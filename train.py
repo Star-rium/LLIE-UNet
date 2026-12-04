@@ -52,8 +52,6 @@ def train(seed, train_loader, val_loader, epochs, eta, train_len, val_len,
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model: {model_cls.__name__} | params: {n_params:,}")
 
-
-    # experiment needed: L1, Gradient, SSIM, PSNR
     criterion = nn.L1Loss()
     optimizer = torch.optim.Adam(
         model.parameters(),
@@ -191,5 +189,5 @@ def summarize_metrics(results_df, ddof=1):
         ]
 
     # print(f"\nMETRIC SUMMARY (SD over images, ddof={ddof})")
-    # print(display.to_string())
+    print(display.to_string())
     return display

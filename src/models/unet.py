@@ -17,7 +17,7 @@ class ConvBlock(nn.Module):
 
 class UNet(nn.Module):
     # 2 downsampling levels, skip connections, output: sigmoid
-    def __init__(self, base=32):
+    def __init__(self, base=16):
         super().__init__()
         self.enc1 = ConvBlock(3, base) # full res
         self.enc2 = ConvBlock(base, base*2) # 1/2 res
