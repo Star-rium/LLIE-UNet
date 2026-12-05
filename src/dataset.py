@@ -12,12 +12,15 @@ class LOLv2Dataset(Dataset):
         root,
         split="Train",
         patch_size=256,
-        augment=False
+        augment=False,
+        cache_in_memory=False
     ):
         self.root = Path(root)
         self.split = split
         self.patch_size = patch_size
         self.augment = augment
+        self.cache_in_memory = cache_in_memory
+        self._cache = {}
 
         self.low_dir = self.root / split / "Low"
         self.normal_dir = self.root / split / "Normal"
@@ -103,14 +106,20 @@ class LOLv2Dataset(Dataset):
         return torch.from_numpy(array).permute(2, 0, 1)
 
     def __getitem__(self, index):
-        low_path, normal_path = self.pairs[index]
-
-        low = Image.open(low_path).convert("RGB")
-        normal = Image.open(normal_path).convert("RGB")
+        if self.cache_in_memory and index in self._cache:
+            low, normal = self._cache[index]
+            low = low.copy()
+            normal = normal.copy()
+        else:
+            low_path, normal_path = self.pairs[index]
+            low = Image.open(low_path).convert("RGB")
+            normal = Image.open(normal_path).convert("RGB")
+            if self.cache_in_memory:
+                self._cache[index] = (low.copy(), normal.copy())
 
         if low.size != normal.size:
             raise ValueError(
-                f"Image size mismatch: {low_path.name}"
+                f"Image size mismatch at index {index}"
             )
 
         low, normal = self._paired_transform(low, normal)

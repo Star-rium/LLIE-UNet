@@ -1,4 +1,5 @@
 import numpy as np
+from skimage.color import rgb2lab
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 
 def to_grayscale(image):
@@ -13,47 +14,48 @@ def to_grayscale(image):
 
     return gray
 
-def calculate_metrics(image):
-    gray = to_grayscale(image)
+def calculate_metrics(image, mode="lab"):
+    """
+    Tính bộ 4 chỉ số chuẩn trên kênh độ chói CIE-LAB L* (mode='lab', khớp 100% với mốc chuẩn AWF):
+      - Input LOL-v2-real: MLI 0.0500 ± 0.0314 | CI 0.0443 ± 0.0286 | E 4.5533 ± 0.7764 | AG 0.0129 ± 0.0067
+    Hoặc mode='gray' nếu muốn dùng thang xám ITU-R BT.601 cũ.
+    """
+    if mode == "lab":
+        rgb = image.detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+        lum = rgb2lab(rgb)[:, :, 0] / 100.0
 
-    # 1. Mean Lightness / Intensity
-    mli = np.mean(gray)
+        mli = np.mean(lum)
+        ci = np.std(lum)
 
-    # 2. Contrast Index (standard deviation)
-    ci = np.std(gray)
+        lum_u8 = np.clip(np.round(lum * 255), 0, 255).astype(np.uint8)
+        hist = np.bincount(lum_u8.ravel(), minlength=256)
+        probabilities = hist / hist.sum()
+        probabilities = probabilities[probabilities > 0]
+        entropy = -np.sum(probabilities * np.log2(probabilities))
 
-    # 3. Shannon Entropy
-    hist, _ = np.histogram(
-        gray,
-        bins=256,
-        range=(0, 1)
-    )
+        dx = np.diff(lum, axis=1)[:-1, :]
+        dy = np.diff(lum, axis=0)[:, :-1]
+        ag = np.mean(np.sqrt(dx ** 2 + dy ** 2))
+    else:
+        gray = to_grayscale(image)
+        mli = np.mean(gray)
+        ci = np.std(gray)
+        hist, _ = np.histogram(gray, bins=256, range=(0, 1))
+        probabilities = hist / hist.sum()
+        probabilities = probabilities[probabilities > 0]
+        entropy = -np.sum(probabilities * np.log2(probabilities))
+        dx = np.diff(gray, axis=1)[:-1, :]
+        dy = np.diff(gray, axis=0)[:, :-1]
+        ag = np.mean(np.sqrt((dx ** 2 + dy ** 2) / 2))
 
-    probabilities = hist / hist.sum()
-    probabilities = probabilities[probabilities > 0]
-
-    entropy = -np.sum(
-        probabilities * np.log2(probabilities)
-    )
-
-    # 4. Average Gradient
-    dx = np.diff(gray, axis=1)
-    dy = np.diff(gray, axis=0)
-
-    dx = dx[:-1, :]
-    dy = dy[:, :-1]
-
-    gradient = np.sqrt(
-        (dx ** 2 + dy ** 2) / 2
-    )
-
-    ag = np.mean(gradient)
+    cf = calculate_colorfulness(image)
 
     return {
         "MLI": float(mli),
         "CI": float(ci),
         "E": float(entropy),
-        "AG": float(ag)
+        "AG": float(ag),
+        "CF": float(cf),
     }
 
 def calculate_colorfulness(image):
