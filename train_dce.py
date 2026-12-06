@@ -73,7 +73,7 @@ class L_spa(nn.Module):
 
 # Exposure Control Loss: ép độ sáng trung bình các vùng 16x16 tiến về mức chuẩn E
 class L_exp(nn.Module):
-    def __init__(self, patch_size=16, mean_val=0.6):
+    def __init__(self, patch_size=16, mean_val=0.37):
         super().__init__()
         self.pool = nn.AvgPool2d(patch_size)
         self.mean_val = mean_val
@@ -102,7 +102,7 @@ class ZeroDCELoss(nn.Module):
         super().__init__()
         self.l_color = L_color().to(device)
         self.l_spa = L_spa().to(device)
-        self.l_exp = L_exp(patch_size=16, mean_val=0.6).to(device)
+        self.l_exp = L_exp(patch_size=16, mean_val=0.37).to(device)
         self.l_tv = L_TV().to(device)
 
     def forward(self, low, enhanced, curve_params):

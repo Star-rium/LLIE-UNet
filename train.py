@@ -7,6 +7,7 @@ import os
 import cv2
 
 from src.metrics import calculate_metrics, calculate_fidelity
+from src.losses import LLIELoss
 from src.models.direct_cnn import DirectCNN
 from src.models.unet import UNet
 from seed import set_seed
@@ -25,14 +26,13 @@ def apply_clahe(img, clip_limit=2.0, tile_grid=(8, 8)):
     return torch.from_numpy(out.astype(np.float32) / 255.0).permute(2, 0, 1)
 
 def train(seed, train_loader, val_loader, epochs, eta, train_len, val_len,
-          load=False, model_cls=DirectCNN, tag="d_cnn"):
+          load=False, model_cls=DirectCNN, tag="d_cnn", criterion=None):
     if load:
         ckpt = torch.load(
             f"./output/checkpoints/{tag}_seed_{seed}.pth",
             map_location=device,
             weights_only=True,
         )
-        # new checkpoints are dicts; very old ones were a raw state_dict
         state = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
 
         model = model_cls().to(device)
@@ -41,7 +41,7 @@ def train(seed, train_loader, val_loader, epochs, eta, train_len, val_len,
 
         best_val = ckpt.get("best_val_loss") if "model_state_dict" in ckpt else None
         return model, None, best_val
-    
+
     print("\n" + "=" * 60)
     print(f"START TRAINING - SEED {seed}")
     print("=" * 60)
@@ -52,15 +52,15 @@ def train(seed, train_loader, val_loader, epochs, eta, train_len, val_len,
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model: {model_cls.__name__} | params: {n_params:,}")
 
-    criterion = nn.L1Loss()
-    optimizer = torch.optim.Adam(
-        model.parameters(),
-        lr=eta
-    )
+    if criterion is None:
+        criterion = LLIELoss().to(device)
+    else:
+        criterion = criterion.to(device)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=eta)
 
     best_val_loss = float("inf")
     best_state = None
-
     history = []
 
     for epoch in range(epochs):
@@ -157,7 +157,6 @@ def evaluate_model(model, seed, test_dataset, clahe=False, clahe_clip=2.0, clahe
                 )
 
             for method_name, image in methods:
-
                 metrics = calculate_metrics(image)
 
                 if method_name == "Ground Truth":
@@ -176,18 +175,21 @@ def evaluate_model(model, seed, test_dataset, clahe=False, clahe_clip=2.0, clahe
     return pd.DataFrame(results)
 
 def summarize_metrics(results_df, ddof=1):
-    """Mean ± SD across test images, per method.
-    ddof=1 -> sample SD (pandas default), ddof=0 -> population SD."""
+    """Mean ± SD across test images, per method."""
     grouped = results_df.groupby("Method")[METRICS]
-    mean = grouped.mean().loc[METHOD_ORDER]
-    std = grouped.std(ddof=ddof).loc[METHOD_ORDER]
+    raw_mean = grouped.mean()
+    raw_std = grouped.std(ddof=ddof)
+
+    order = [m for m in METHOD_ORDER if m in raw_mean.index]
+    mean = raw_mean.loc[order]
+    std = raw_std.loc[order]
 
     display = pd.DataFrame(index=mean.index)
     for m in METRICS:
         display[f"{m} Mean ± SD"] = [
-            f"{mean.loc[k, m]:.4f} ± {std.loc[k, m]:.4f}" for k in mean.index
+            "N/A" if pd.isna(mean.loc[k, m]) else f"{mean.loc[k, m]:.4f} ± {std.loc[k, m]:.4f}"
+            for k in mean.index
         ]
 
-    # print(f"\nMETRIC SUMMARY (SD over images, ddof={ddof})")
     print(display.to_string())
     return display
