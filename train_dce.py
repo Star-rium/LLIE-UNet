@@ -102,7 +102,7 @@ class ZeroDCELoss(nn.Module):
         super().__init__()
         self.l_color = L_color().to(device)
         self.l_spa = L_spa().to(device)
-        self.l_exp = L_exp(patch_size=16, mean_val=0.37).to(device)
+        self.l_exp = L_exp(patch_size=16, mean_val=0.46).to(device)
         self.l_tv = L_TV().to(device)
 
     def forward(self, low, enhanced, curve_params):
@@ -113,7 +113,7 @@ class ZeroDCELoss(nn.Module):
         return loss_tv + loss_spa + loss_col + loss_exp
 
 def train_dce(seed, train_loader, val_loader, epochs, eta, train_len, val_len,
-              load=False, model_cls=ZeroDCE, tag="zero_dce"):
+              load=False, model_cls=ZeroDCE, tag="zero_dce_all"):
     if load:
         ckpt = torch.load(
             f"./output/checkpoints/{tag}_seed_{seed}.pth",
@@ -152,21 +152,26 @@ def train_dce(seed, train_loader, val_loader, epochs, eta, train_len, val_len,
         train_loss = 0.0
 
         # Vẫn unpack (low, normal) từ DataLoader của bạn, nhưng KHÔNG dùng tới normal
-        for low, _ in train_loader:
-            low = low.to(device)
+        for low, normal in train_loader:
+            if tag == "zero_dce_all":
+                inputs = torch.cat([low, normal], dim=0).to(device)
+            else: inputs = low.to(device)
 
             optimizer.zero_grad()
-            enhanced, curve_params = model(low)
-            loss = criterion(low, enhanced, curve_params)
+            enhanced, curve_params = model(inputs)
+            loss = criterion(inputs, enhanced, curve_params)
 
             loss.backward()
             optimizer.step()
 
-            train_loss += loss.item() * low.size(0)
+            train_loss += loss.item() * inputs.size(0)
 
-        train_loss /= train_len
+        if tag == "zero_dce_all":
+            train_loss /= (train_len * 2)
+        else: train_loss /= train_len
 
-        # Validation (tính loss trên tập val không cần ground truth)
+
+        # Validation
         model.eval()
         val_loss = 0.0
         with torch.no_grad():
