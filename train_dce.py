@@ -188,7 +188,7 @@ def train_dce(seed, train_loader, val_loader, epochs, eta, train_len, val_len,
 
         history.append({
             "Seed": seed,
-            "Epoch": epoch + 1,
+            "Epoch": epoch + 1, 
             "Train_Loss": train_loss,
             "Val_Loss": val_loss
         })
