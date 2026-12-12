@@ -43,5 +43,5 @@ class UNet(nn.Module):
         up1 = F.interpolate(d2, size=e1.shape[-2:], mode="bilinear", align_corners=False)
         d1 = self.dec1(torch.cat([up1, e1], dim=1))
 
-        out = torch.sigmoid(self.out(d1))
+        out = torch.tanh(self.out(d1))
         return out[..., :h, :w]
