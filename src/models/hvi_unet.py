@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 from src.hvi_transform import RGB_HVI
-from src.models.unet import UNet
+from src.models.res_unet import UNet
 
 class HVI_UNet(nn.Module):
     def __init__(self):

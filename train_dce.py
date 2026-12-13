@@ -102,13 +102,13 @@ class ZeroDCELoss(nn.Module):
         super().__init__()
         self.l_color = L_color().to(device)
         self.l_spa = L_spa().to(device)
-        self.l_exp = L_exp(patch_size=16, mean_val=0.46).to(device)
+        self.l_exp = L_exp(patch_size=64, mean_val=0.6).to(device)
         self.l_tv = L_TV().to(device)
 
     def forward(self, low, enhanced, curve_params):
-        loss_tv  = 200 * self.l_tv(curve_params)
+        loss_tv  = 600 * self.l_tv(curve_params)
         loss_spa = 1   * self.l_spa(low, enhanced)
-        loss_col = 5   * self.l_color(enhanced)
+        loss_col = 15  * self.l_color(enhanced)
         loss_exp = 10  * self.l_exp(enhanced)
         return loss_tv + loss_spa + loss_col + loss_exp
 
