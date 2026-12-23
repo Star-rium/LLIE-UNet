@@ -102,7 +102,7 @@ class ZeroDCELoss(nn.Module):
         super().__init__()
         self.l_color = L_color().to(device)
         self.l_spa = L_spa().to(device)
-        self.l_exp = L_exp(patch_size=64, mean_val=0.6).to(device)
+        self.l_exp = L_exp(patch_size=32, mean_val=0.6).to(device)
         self.l_tv = L_TV().to(device)
 
     def forward(self, low, enhanced, curve_params):
@@ -151,9 +151,9 @@ def train_dce(seed, train_loader, val_loader, epochs, eta, train_len, val_len,
         model.return_curve = True  # Bật chế độ trả về cả tham số đường cong x_r
         train_loss = 0.0
 
-        # Vẫn unpack (low, normal) từ DataLoader của bạn, nhưng KHÔNG dùng tới normal
+        # Vẫn unpack (low, normal) từ DataLoader, nhưng KHÔNG dùng tới normal
         for low, normal in train_loader:
-            if tag == "zero_dce_all":
+            if tag == "zero_dce_all" or tag == "zero_dce_all_0.46_mean_val":
                 inputs = torch.cat([low, normal], dim=0).to(device)
             else: inputs = low.to(device)
 
