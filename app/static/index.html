@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LLIE Visualizer — Real_captured</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <div>
+        <h1>LLIE Visualizer</h1>
+        <p>LOL-v2 Real_captured</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <label class="field-inline">
+        <span>Mô hình</span>
+        <select id="model-select" aria-label="Chọn mô hình"></select>
+      </label>
+
+      <label class="field-inline">
+        <span>Tập dữ liệu</span>
+        <select id="split-select" aria-label="Chọn tập dữ liệu"></select>
+      </label>
+    </div>
+
+    <div class="topbar-status">
+      <span id="device-badge" class="pill">—</span>
+      <span id="latency-badge" class="pill pill-outline">— ms</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left column: dataset image list -->
+    <aside class="panel panel-left">
+      <div class="panel-head">
+        <h2>Danh sách ảnh</h2>
+        <span id="image-count" class="count">0</span>
+      </div>
+      <div class="search-wrap">
+        <input id="search-input" type="search" placeholder="Tìm theo ID (VD: 00690)..." autocomplete="off" />
+      </div>
+      <div id="image-list" class="image-list" role="listbox" aria-label="Danh sách ảnh dataset"></div>
+      <div class="hint">Phím <strong>↑</strong> / <strong>↓</strong> để đổi ảnh</div>
+    </aside>
+
+    <!-- Center: side-by-side comparison + metrics below each image -->
+    <section class="stage">
+      <div id="error-banner" class="error-banner" hidden></div>
+
+      <div class="compare-grid">
+        <!-- Restored pane -->
+        <article class="image-card">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2 id="restored-title">Mô hình khôi phục</h2>
+              <span id="restored-subtitle" class="meta-text">—</span>
+            </div>
+            <div class="segmented" role="group" aria-label="Chế độ xem ảnh trái">
+              <button type="button" id="view-restored" class="seg-btn active">Khôi phục</button>
+              <button type="button" id="view-input" class="seg-btn">Input gốc</button>
+            </div>
+          </div>
+          <div class="canvas-box">
+            <img id="img-left" alt="Ảnh khôi phục của mô hình" />
+            <div id="loading-overlay" class="loading-overlay" hidden>
+              <span>Đang xử lý...</span>
+            </div>
+          </div>
+          <div class="metrics-grid" id="metrics-left">
+            <div class="metric"><span class="m-label">MLI</span><span class="m-val" data-m="MLI">—</span></div>
+            <div class="metric"><span class="m-label">CI</span><span class="m-val" data-m="CI">—</span></div>
+            <div class="metric"><span class="m-label">E</span><span class="m-val" data-m="E">—</span></div>
+            <div class="metric"><span class="m-label">AG</span><span class="m-val" data-m="AG">—</span></div>
+            <div class="metric"><span class="m-label">PSNR</span><span class="m-val" data-m="PSNR">—</span></div>
+            <div class="metric"><span class="m-label">SSIM</span><span class="m-val" data-m="SSIM">—</span></div>
+          </div>
+        </article>
+
+        <!-- Ground Truth pane -->
+        <article class="image-card">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2>Ground Truth</h2>
+              <span id="gt-subtitle" class="meta-text">—</span>
+            </div>
+            <span class="pill pill-outline">Ảnh chuẩn</span>
+          </div>
+          <div class="canvas-box">
+            <img id="img-right" alt="Ảnh Ground Truth" />
+          </div>
+          <div class="metrics-grid" id="metrics-right">
+            <div class="metric"><span class="m-label">MLI</span><span class="m-val" data-m="MLI">—</span></div>
+            <div class="metric"><span class="m-label">CI</span><span class="m-val" data-m="CI">—</span></div>
+            <div class="metric"><span class="m-label">E</span><span class="m-val" data-m="E">—</span></div>
+            <div class="metric"><span class="m-label">AG</span><span class="m-val" data-m="AG">—</span></div>
+            <div class="metric"><span class="m-label">PSNR</span><span class="m-val" data-m="PSNR">—</span></div>
+            <div class="metric"><span class="m-label">SSIM</span><span class="m-val" data-m="SSIM">—</span></div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Right column: CLAHE configuration & model info -->
+    <aside class="panel panel-right">
+      <div class="panel-head">
+        <h2>Cấu hình CLAHE</h2>
+      </div>
+
+      <div class="config-body">
+        <div class="switch-row">
+          <div>
+            <div class="cfg-label">Bật hậu xử lý CLAHE</div>
+            <div class="cfg-sub">Áp dụng trên kênh độ chói L*</div>
+          </div>
+          <label class="switch" aria-label="Bật tắt CLAHE">
+            <input type="checkbox" id="clahe-toggle" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div id="clahe-params" class="cfg-group">
+          <div class="cfg-field">
+            <div class="cfg-row">
+              <label for="clip-range" class="cfg-label">clipLimit</label>
+              <span id="clip-value" class="num-pill">2.0</span>
+            </div>
+            <input id="clip-range" type="range" min="0.5" max="5.0" step="0.1" value="2.0" />
+            <div class="range-ends"><span>0.5</span><span>5.0</span></div>
+          </div>
+
+          <div class="cfg-field">
+            <div class="cfg-label">tileGridSize</div>
+            <div id="tile-group" class="tile-grid" role="group" aria-label="Chọn tileGridSize">
+              <button type="button" class="tile-btn" data-tile="2">2×2</button>
+              <button type="button" class="tile-btn" data-tile="4">4×4</button>
+              <button type="button" class="tile-btn active" data-tile="8">8×8</button>
+              <button type="button" class="tile-btn" data-tile="12">12×12</button>
+              <button type="button" class="tile-btn" data-tile="16">16×16</button>
+            </div>
+          </div>
+        </div>
+
+        <button type="button" id="reset-btn" class="btn-outline">Khôi phục mặc định</button>
+
+        <div class="divider"></div>
+
+        <div class="info-block">
+          <h3>Thông tin mô hình</h3>
+          <dl class="info-list">
+            <div><dt>Kiến trúc</dt><dd id="info-paradigm">—</dd></div>
+            <div><dt>Tham số</dt><dd id="info-params">—</dd></div>
+            <div><dt>Best Val Loss</dt><dd id="info-val">—</dd></div>
+            <div><dt>Kích thước ảnh</dt><dd id="info-size">—</dd></div>
+          </dl>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="info-block">
+          <h3>Thời gian xử lý</h3>
+          <dl class="info-list">
+            <div><dt>Suy luận mô hình</dt><dd id="t-model">—</dd></div>
+            <div><dt>Hậu xử lý CLAHE</dt><dd id="t-clahe">—</dd></div>
+            <div><dt>Tổng</dt><dd id="t-total">—</dd></div>
+          </dl>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
