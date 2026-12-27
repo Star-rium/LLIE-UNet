@@ -1,10 +1,11 @@
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageOps
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 import random
 import re
+
 
 class LOLv2Dataset(Dataset):
     def __init__(
@@ -12,12 +13,16 @@ class LOLv2Dataset(Dataset):
         root,
         split="Train",
         patch_size=256,
-        augment=False
+        augment=False,
+        max_side=600,
+        multiple_of=4,
     ):
         self.root = Path(root)
         self.split = split
         self.patch_size = patch_size
         self.augment = augment
+        self.max_side = max_side
+        self.multiple_of = multiple_of
 
         self.low_dir = self.root / split / "Low"
         self.normal_dir = self.root / split / "Normal"
@@ -67,6 +72,24 @@ class LOLv2Dataset(Dataset):
     def __len__(self):
         return len(self.pairs)
 
+    def _resize_image(self, image):
+        width, height = image.size
+        scale = 1.0
+        if self.max_side is not None:
+            scale = min(1.0, self.max_side / max(width, height))
+
+        new_w = int(round(width * scale))
+        new_h = int(round(height * scale))
+
+        if self.multiple_of:
+            new_w = max(self.multiple_of, new_w // self.multiple_of * self.multiple_of)
+            new_h = max(self.multiple_of, new_h // self.multiple_of * self.multiple_of)
+
+        if (new_w, new_h) != (width, height):
+            image = image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+        return image
+
     def _paired_transform(self, low, normal):
         if self.augment:
             width, height = low.size
@@ -81,7 +104,7 @@ class LOLv2Dataset(Dataset):
                 left,
                 top,
                 left + self.patch_size,
-                top + self.patch_size
+                top + self.patch_size,
             )
 
             low = low.crop(box)
@@ -105,13 +128,16 @@ class LOLv2Dataset(Dataset):
     def __getitem__(self, index):
         low_path, normal_path = self.pairs[index]
 
-        low = Image.open(low_path).convert("RGB")
-        normal = Image.open(normal_path).convert("RGB")
+        with Image.open(low_path) as img:
+            low = ImageOps.exif_transpose(img).convert("RGB")
+        with Image.open(normal_path) as img:
+            normal = ImageOps.exif_transpose(img).convert("RGB")
 
         if low.size != normal.size:
-            raise ValueError(
-                f"Image size mismatch: {low_path.name}"
-            )
+            raise ValueError(f"Image size mismatch: {low_path.name}")
+
+        low = self._resize_image(low)
+        normal = self._resize_image(normal)
 
         low, normal = self._paired_transform(low, normal)
 

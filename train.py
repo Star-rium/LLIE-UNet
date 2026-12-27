@@ -131,7 +131,7 @@ METHOD_ORDER = ["Input", "Output", "Output+CLAHE", "Ground Truth"]
 
 def evaluate_model(model, seed, test_dataset, clahe=False, clahe_clip=2.0, clahe_tiles=(8, 8)):
     print(f"\nEvaluating seed {seed}...")
-    assert len(test_dataset) == 100, f"Expected 100 test images, got {len(test_dataset)}"
+    assert len(test_dataset) == 104, f"Expected 104 test images, got {len(test_dataset)}"
     model.eval()
 
     results = []
