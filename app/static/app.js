@@ -198,8 +198,11 @@
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       state.lastResponse = data;
-      el.gtSubtitle.textContent = `${data.image.normal_name} (${data.image.width}×${data.image.height})`;
-      el.infoSize.textContent = `${data.image.width} × ${data.image.height}`;
+      const sizeLabel = data.image.resized
+        ? `${data.image.width}×${data.image.height} (gốc ${data.image.orig_width}×${data.image.orig_height})`
+        : `${data.image.width}×${data.image.height}`;
+      el.gtSubtitle.textContent = `${data.image.normal_name} (${sizeLabel})`;
+      el.infoSize.textContent = sizeLabel;
       updateModelInfo(data.model);
       renderMetrics(el.metricsRight, data.metrics_gt);
       syncLeftPane();

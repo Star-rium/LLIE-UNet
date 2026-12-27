@@ -17,12 +17,13 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.dataset import LOLv2Dataset
 from src.metrics import calculate_fidelity, calculate_metrics
 from src.models.direct_cnn import DirectCNN
 from src.models.unet import UNet
@@ -131,8 +132,23 @@ def _tensor_to_png_data_url(chw: torch.Tensor) -> str:
     return f"data:image/png;base64,{b64}"
 
 
-def _pil_to_tensor(path: Path) -> torch.Tensor:
-    im = Image.open(path).convert("RGB")
+def _make_resizer(max_side: Optional[int] = 600, multiple_of: int = 4) -> LOLv2Dataset:
+    """Reuse LOLv2Dataset._resize_image without scanning dataset directories again."""
+    helper = object.__new__(LOLv2Dataset)
+    helper.max_side = max_side
+    helper.multiple_of = multiple_of
+    return helper
+
+
+def _load_pil_rgb(path: Path, resizer: LOLv2Dataset) -> Tuple[Image.Image, Tuple[int, int]]:
+    with Image.open(path) as img:
+        im = ImageOps.exif_transpose(img).convert("RGB")
+    orig_size = im.size  # (width, height)
+    im = resizer._resize_image(im)
+    return im, orig_size
+
+
+def _pil_to_tensor(im: Image.Image) -> torch.Tensor:
     arr = np.asarray(im, dtype=np.float32) / 255.0
     return torch.from_numpy(arr).permute(2, 0, 1)
 
@@ -147,13 +163,22 @@ def _round_metrics(m: Dict[str, Optional[float]]) -> Dict[str, Optional[float]]:
 class LLIEEngine:
     """Thread-safe inference engine with lazy model loading and raw-output LRU cache."""
 
-    def __init__(self, device: Optional[str] = None, cache_limit: int = 32):
+    def __init__(
+        self,
+        device: Optional[str] = None,
+        cache_limit: int = 32,
+        max_side: int = 600,
+        multiple_of: int = 4,
+    ):
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = torch.device(device)
         self.ckpt_dir = REPO_ROOT / "output/checkpoints"
         self.cache_limit = cache_limit
+        self.max_side = max_side
+        self.multiple_of = multiple_of
+        self._resizer = _make_resizer(max_side=max_side, multiple_of=multiple_of)
 
         self._lock = threading.Lock()
         self._models: Dict[str, torch.nn.Module] = {}
@@ -196,6 +221,8 @@ class LLIEEngine:
                 if self.device.type == "cuda" and torch.cuda.is_available()
                 else "CPU"
             ),
+            "max_side": self.max_side,
+            "multiple_of": self.multiple_of,
             "default_model": "zero_dce_all" if "zero_dce_all" in self._model_meta else next(iter(self._model_meta)),
             "default_split": "real_test" if "real_test" in self.splits else next(iter(self.splits)),
             "models": list(self._model_meta.values()),
@@ -246,6 +273,13 @@ class LLIEEngine:
             return pair["normal_path"]
         raise ValueError("kind must be 'low' or 'normal'")
 
+    def get_display_png_bytes(self, split_id: str, image_id: str, kind: str) -> bytes:
+        path = self.get_image_path(split_id, image_id, kind)
+        im, _ = _load_pil_rgb(path, self._resizer)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG", compress_level=3)
+        return buf.getvalue()
+
     def get_thumbnail_jpeg(self, split_id: str, image_id: str) -> bytes:
         pair = self._require_pair(split_id, image_id)
         key = (split_id, image_id)
@@ -253,7 +287,8 @@ class LLIEEngine:
             if key in self._thumb_cache:
                 self._thumb_cache.move_to_end(key)
                 return self._thumb_cache[key]
-        im = Image.open(pair["normal_path"]).convert("RGB")
+        with Image.open(pair["normal_path"]) as img:
+            im = ImageOps.exif_transpose(img).convert("RGB")
         im.thumbnail((128, 96), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=78)
@@ -277,8 +312,14 @@ class LLIEEngine:
         t0 = time.perf_counter()
         pair = self._require_pair(split_id, image_id)
 
-        low = _pil_to_tensor(pair["low_path"])
-        normal = _pil_to_tensor(pair["normal_path"])
+        low_im, orig_low_size = _load_pil_rgb(pair["low_path"], self._resizer)
+        normal_im, _ = _load_pil_rgb(pair["normal_path"], self._resizer)
+        if normal_im.size != low_im.size:
+            raise ValueError(
+                f"Image size mismatch after resize: {pair['low_name']} ({low_im.size}) vs {pair['normal_name']} ({normal_im.size})"
+            )
+        low = _pil_to_tensor(low_im)
+        normal = _pil_to_tensor(normal_im)
 
         cache_key = (model_id, split_id, image_id)
         cache_hit = False
@@ -326,10 +367,20 @@ class LLIEEngine:
         total_ms = (time.perf_counter() - t0) * 1000.0
 
         h, w = int(final_out.shape[1]), int(final_out.shape[2])
+        orig_w, orig_h = orig_low_size
         return {
             "model": self._model_meta[model_id],
             "split": split_id,
-            "image": {"id": pair["id"], "low_name": pair["low_name"], "normal_name": pair["normal_name"], "width": w, "height": h},
+            "image": {
+                "id": pair["id"],
+                "low_name": pair["low_name"],
+                "normal_name": pair["normal_name"],
+                "width": w,
+                "height": h,
+                "orig_width": orig_w,
+                "orig_height": orig_h,
+                "resized": (orig_w, orig_h) != (w, h),
+            },
             "clahe": {"enabled": bool(clahe), "clip_limit": float(clip_limit), "tile_size": int(tile_size)},
             "restored_png": _tensor_to_png_data_url(final_out),
             "metrics_restored": m_restored,

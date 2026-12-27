@@ -82,8 +82,14 @@ def make_handler(engine: LLIEEngine):
                     split_id = qs.get("split", ["real_test"])[0]
                     image_id = qs.get("image_id", [""])[0]
                     kind = qs.get("kind", ["normal"])[0]
-                    img_path = engine.get_image_path(split_id, image_id, kind)
-                    return self._send_file(img_path, cache_control="public, max-age=3600")
+                    raw = engine.get_display_png_bytes(split_id, image_id, kind)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
 
                 # Static assets with strict traversal check
                 rel = "index.html" if path == "/" else path.lstrip("/")
@@ -152,12 +158,13 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--device", default=None, help="cuda or cpu (auto by default)")
+    parser.add_argument("--max-side", type=int, default=600, help="Max image side before inference (matches LOLv2Dataset)")
     args = parser.parse_args()
 
-    engine = LLIEEngine(device=args.device)
+    engine = LLIEEngine(device=args.device, max_side=args.max_side)
     meta = engine.get_meta()
     print(f"LLIE Visualizer starting on http://{args.host}:{args.port}")
-    print(f"Device: {meta['device']} ({meta['device_name']})")
+    print(f"Device: {meta['device']} ({meta['device_name']}) | max_side={meta['max_side']}, multiple_of={meta['multiple_of']}")
     print(f"Models loaded metadata: {len(meta['models'])} | Splits: {[s['id'] + ':' + str(s['count']) for s in meta['splits']]}")
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
