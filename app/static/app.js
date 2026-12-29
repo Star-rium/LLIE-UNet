@@ -13,12 +13,22 @@
     clipLimit: 2.0,
     tileSize: 8,
     leftView: "restored", // "restored" | "input"
+    mode: "compare",      // "compare" | "explainer"
     lastResponse: null,
     activeController: null,
     debounceTimer: null,
   };
 
   const el = {
+    workspace: document.getElementById("workspace"),
+    tabCompare: document.getElementById("tab-compare"),
+    tabExplainer: document.getElementById("tab-explainer"),
+    compareStage: document.getElementById("compare-stage"),
+    compareSidebar: document.getElementById("compare-sidebar"),
+    explainerStage: document.getElementById("explainer-stage"),
+    openExplainerBtn: document.getElementById("open-explainer-btn"),
+    expBackBtn: document.getElementById("exp-back-btn"),
+    expSwitchZdce: document.getElementById("exp-switch-zdce"),
     modelSelect: document.getElementById("model-select"),
     splitSelect: document.getElementById("split-select"),
     deviceBadge: document.getElementById("device-badge"),
@@ -227,11 +237,42 @@
     state.debounceTimer = setTimeout(runEnhance, delay);
   }
 
+  function setMode(nextMode) {
+    state.mode = nextMode;
+    const isExp = nextMode === "explainer";
+    el.tabCompare.classList.toggle("active", !isExp);
+    el.tabCompare.setAttribute("aria-selected", String(!isExp));
+    el.tabExplainer.classList.toggle("active", isExp);
+    el.tabExplainer.setAttribute("aria-selected", String(isExp));
+    el.workspace.classList.toggle("mode-explainer", isExp);
+    el.compareStage.hidden = isExp;
+    el.compareSidebar.hidden = isExp;
+    el.explainerStage.hidden = !isExp;
+    if (isExp && window.ZDCEExplainer) {
+      refreshExplainer();
+    } else if (window.ZDCEExplainer) {
+      window.ZDCEExplainer.closeModal();
+    }
+  }
+
+  function refreshExplainer() {
+    if (!window.ZDCEExplainer) return;
+    window.ZDCEExplainer.refresh({
+      modelId: state.modelId,
+      splitId: state.splitId,
+      imageId: state.imageId,
+      clahe: state.clahe,
+      clipLimit: state.clipLimit,
+      tileSize: state.tileSize,
+    });
+  }
+
   function selectImage(id) {
     if (id === state.imageId) return;
     state.imageId = id;
     markActiveItem();
     runEnhance();
+    if (state.mode === "explainer") refreshExplainer();
   }
 
   async function loadSplit(splitId) {
@@ -283,14 +324,29 @@
   }
 
   // Event bindings
+  el.tabCompare.addEventListener("click", () => setMode("compare"));
+  el.tabExplainer.addEventListener("click", () => setMode("explainer"));
+  el.openExplainerBtn.addEventListener("click", () => setMode("explainer"));
+  el.expBackBtn.addEventListener("click", () => setMode("compare"));
+  el.expSwitchZdce.addEventListener("click", () => {
+    state.modelId = "zero_dce_all";
+    el.modelSelect.value = state.modelId;
+    updateModelInfo(state.modelsById[state.modelId]);
+    runEnhance();
+    refreshExplainer();
+  });
+
   el.modelSelect.addEventListener("change", () => {
     state.modelId = el.modelSelect.value;
     updateModelInfo(state.modelsById[state.modelId]);
     runEnhance();
+    if (state.mode === "explainer") refreshExplainer();
   });
 
   el.splitSelect.addEventListener("change", () => {
-    loadSplit(el.splitSelect.value).catch((err) => showError(err.message));
+    loadSplit(el.splitSelect.value)
+      .then(() => { if (state.mode === "explainer") refreshExplainer(); })
+      .catch((err) => showError(err.message));
   });
 
   el.searchInput.addEventListener("input", renderImageList);

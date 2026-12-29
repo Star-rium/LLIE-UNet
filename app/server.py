@@ -21,11 +21,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.inference import LLIEEngine
+from app.explainer import ZeroDCEExplainer
 
 VALID_TILES = {2, 4, 8, 12, 16}
 
 
-def make_handler(engine: LLIEEngine):
+def make_handler(engine: LLIEEngine, explainer: ZeroDCEExplainer):
     class LLIEHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             # Keep terminal log clean and compact
@@ -113,7 +114,7 @@ def make_handler(engine: LLIEEngine):
 
         def do_POST(self):
             parsed = urlparse(self.path)
-            if parsed.path != "/api/enhance":
+            if parsed.path not in ("/api/enhance", "/api/zdce/overview", "/api/zdce/neuron", "/api/zdce/pixel"):
                 return self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -124,24 +125,76 @@ def make_handler(engine: LLIEEngine):
                 model_id = str(payload.get("model_id", "zero_dce_all"))
                 split_id = str(payload.get("split", "real_test"))
                 image_id = str(payload.get("image_id", ""))
-                clahe = bool(payload.get("clahe", False))
-                clip_limit = float(payload.get("clip_limit", 2.0))
-                tile_size = int(payload.get("tile_size", 8))
 
-                if not (0.5 <= clip_limit <= 5.0):
-                    return self._send_error_json(HTTPStatus.BAD_REQUEST, "clip_limit must be in [0.5, 5.0]")
-                if tile_size not in VALID_TILES:
-                    return self._send_error_json(HTTPStatus.BAD_REQUEST, f"tile_size must be one of {sorted(VALID_TILES)}")
+                if parsed.path == "/api/enhance":
+                    clahe = bool(payload.get("clahe", False))
+                    clip_limit = float(payload.get("clip_limit", 2.0))
+                    tile_size = int(payload.get("tile_size", 8))
 
-                result = engine.enhance(
-                    model_id=model_id,
-                    split_id=split_id,
-                    image_id=image_id,
-                    clahe=clahe,
-                    clip_limit=clip_limit,
-                    tile_size=tile_size,
-                )
-                return self._send_json(result)
+                    if not (0.5 <= clip_limit <= 5.0):
+                        return self._send_error_json(HTTPStatus.BAD_REQUEST, "clip_limit must be in [0.5, 5.0]")
+                    if tile_size not in VALID_TILES:
+                        return self._send_error_json(HTTPStatus.BAD_REQUEST, f"tile_size must be one of {sorted(VALID_TILES)}")
+
+                    result = engine.enhance(
+                        model_id=model_id,
+                        split_id=split_id,
+                        image_id=image_id,
+                        clahe=clahe,
+                        clip_limit=clip_limit,
+                        tile_size=tile_size,
+                    )
+                    return self._send_json(result)
+
+                if parsed.path == "/api/zdce/overview":
+                    clahe = bool(payload.get("clahe", True))
+                    clip_limit = float(payload.get("clip_limit", 2.0))
+                    tile_size = int(payload.get("tile_size", 8))
+                    if not (0.5 <= clip_limit <= 5.0):
+                        return self._send_error_json(HTTPStatus.BAD_REQUEST, "clip_limit must be in [0.5, 5.0]")
+                    if tile_size not in VALID_TILES:
+                        return self._send_error_json(HTTPStatus.BAD_REQUEST, f"tile_size must be one of {sorted(VALID_TILES)}")
+                    result = explainer.get_overview(
+                        model_id=model_id,
+                        split_id=split_id,
+                        image_id=image_id,
+                        clahe=clahe,
+                        clip_limit=clip_limit,
+                        tile_size=tile_size,
+                    )
+                    return self._send_json(result)
+
+                if parsed.path == "/api/zdce/neuron":
+                    layer_name = str(payload.get("layer", "e_conv1"))
+                    channel = int(payload.get("channel", 0))
+                    top_k = int(payload.get("top_k", 6))
+                    result = explainer.get_neuron_detail(
+                        model_id=model_id,
+                        split_id=split_id,
+                        image_id=image_id,
+                        layer_name=layer_name,
+                        channel=channel,
+                        top_k=max(1, min(12, top_k)),
+                    )
+                    return self._send_json(result)
+
+                if parsed.path == "/api/zdce/pixel":
+                    layer_name = str(payload.get("layer", "e_conv1"))
+                    channel = int(payload.get("channel", 0))
+                    y = int(payload.get("y", 0))
+                    x = int(payload.get("x", 0))
+                    top_k = int(payload.get("top_k", 6))
+                    result = explainer.get_pixel_math(
+                        model_id=model_id,
+                        split_id=split_id,
+                        image_id=image_id,
+                        layer_name=layer_name,
+                        channel=channel,
+                        y=y,
+                        x=x,
+                        top_k=max(1, min(12, top_k)),
+                    )
+                    return self._send_json(result)
 
             except KeyError as exc:
                 return self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
@@ -162,12 +215,13 @@ def main():
     args = parser.parse_args()
 
     engine = LLIEEngine(device=args.device, max_side=args.max_side)
+    explainer = ZeroDCEExplainer(engine, cache_limit=2)
     meta = engine.get_meta()
     print(f"LLIE Visualizer starting on http://{args.host}:{args.port}")
     print(f"Device: {meta['device']} ({meta['device_name']}) | max_side={meta['max_side']}, multiple_of={meta['multiple_of']}")
     print(f"Models loaded metadata: {len(meta['models'])} | Splits: {[s['id'] + ':' + str(s['count']) for s in meta['splits']]}")
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, explainer))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

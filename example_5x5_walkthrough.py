@@ -21,11 +21,16 @@ import numpy as np
 import torch
 
 from src.models.z_dce import ZeroDCE
+from src.models.direct_cnn import DirectCNN
+from src.models.unet import UNet
 from src.metrics import calculate_metrics
 from train import apply_clahe
 
 
-CHECKPOINT_PATH = Path(__file__).resolve().parent / "output" / "checkpoints" / "zero_dce_all_seed_42.pth"
+CHECKPOINT_DIR = Path(__file__).resolve().parent / "output" / "checkpoints"
+CHECKPOINT_PATH = CHECKPOINT_DIR / "zero_dce_all_seed_42.pth"
+DCNN_CHECKPOINT_PATH = CHECKPOINT_DIR / "d_cnn_seed_42.pth"
+UNET_CHECKPOINT_PATH = CHECKPOINT_DIR / "unet_seed_42.pth"
 CLIP_LIMIT = 2.0
 TILE_GRID_5X5 = (1, 1)
 
@@ -401,6 +406,50 @@ def main():
 
     print("\nGhi chu: Cac chi so tren duoc tinh tren 25 pixel (5x5) nen chi mang y nghia")
     print("minh hoa thu tu tinh toan; ket qua danh gia chinh thuc tinh tren 100 anh 400x600.")
+
+    # ------------------------------------------------------------------
+    # BUOC 8: DOI CHIEU HAI MO HINH DOI CHUNG (DirectCNN va U-Net)
+    # ------------------------------------------------------------------
+    print("\n" + "-" * 78)
+    print("BUOC 8. DOI CHIEU DirectCNN VA U-Net TREN CUNG MA TRAN 5x5")
+    print("-" * 78)
+    baseline_results = []
+    for label, cls, ck_path in [
+        ("DirectCNN", DirectCNN, DCNN_CHECKPOINT_PATH),
+        ("U-Net", UNet, UNET_CHECKPOINT_PATH),
+    ]:
+        if not ck_path.exists():
+            print(f"  [Bo qua] Khong tim thay checkpoint: {ck_path.name}")
+            continue
+        ck = torch.load(ck_path, map_location="cpu", weights_only=True)
+        sd = ck["model_state_dict"] if "model_state_dict" in ck else ck
+        bm = cls()
+        bm.load_state_dict(sd)
+        bm.eval()
+        with torch.no_grad():
+            by = bm(x_tensor).squeeze(0).clamp(0, 1)
+        bu8 = (by.permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
+        bmet = calculate_metrics(by)
+        baseline_results.append((label, bu8, bmet, sum(p.numel() for p in bm.parameters()), ck.get("best_val_loss")))
+        print(f"\n[{label} | {ck_path.name} | {sum(p.numel() for p in bm.parameters()):,} tham so]")
+        print(f"  Pixel (2, 2): RGB_u8={tuple(int(v) for v in bu8[2, 2])} | "
+              f"f32=({float(by[0,2,2]):.4f}, {float(by[1,2,2]):.4f}, {float(by[2,2,2]):.4f})")
+        print_matrix_int(f"{label}_R (uint8)", bu8[:, :, 0])
+        print_matrix_int(f"{label}_G (uint8)", bu8[:, :, 1])
+        print_matrix_int(f"{label}_B (uint8)", bu8[:, :, 2])
+
+    if baseline_results:
+        print("\n[Bang so sanh nhanh 5 trang thai tren cung ma tran 5x5]")
+        print(f"  {'Mo hinh':<20s} | {'(2,2) RGB_u8':<15s} | {'MLI':>7s} | {'CI':>7s} | {'E (bit)':>7s} | {'AG':>7s}")
+        print("  " + "-" * 74)
+        rows_cmp = [("Input (goc)", tuple(int(v) for v in rgb_u8[2, 2]), m_in)]
+        for lbl, bu8, bmet, _, _ in baseline_results:
+            rows_cmp.append((lbl, tuple(int(v) for v in bu8[2, 2]), bmet))
+        rows_cmp.append(("Zero-DCE", tuple(int(v) for v in zdce_u8[2, 2]), m_zdce))
+        rows_cmp.append(("Zero-DCE + CLAHE", tuple(int(v) for v in out_u8[2, 2]), m_out))
+        for lbl, pix, met in rows_cmp:
+            print(f"  {lbl:<20s} | {str(pix):<15s} | {met['MLI']:7.4f} | {met['CI']:7.4f} | {met['E']:7.4f} | {met['AG']:7.4f}")
+
     print("=" * 78)
 
 
