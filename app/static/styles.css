@@ -878,8 +878,10 @@ input[type="range"]::-moz-range-thumb {
 
 .graph-inner {
   position: relative;
-  min-width: 1060px;
-  padding-top: 76px;
+  display: inline-block;
+  min-width: 100%;
+  padding-top: 64px;
+  padding-right: 12px;
 }
 
 .links-svg {
@@ -918,13 +920,13 @@ input[type="range"]::-moz-range-thumb {
 .graph-columns {
   position: relative;
   z-index: 2;
-  display: grid;
-  grid-template-columns: repeat(8, minmax(118px, 1fr));
-  gap: 16px;
-  align-items: start;
+  display: flex;
+  align-items: flex-start;
+  gap: 18px;
 }
 
 .layer-col {
+  flex: 0 0 132px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -932,6 +934,102 @@ input[type="range"]::-moz-range-thumb {
   border: 1px solid var(--accent-16);
   border-radius: var(--radius-sm);
   background: var(--bg);
+}
+
+.layer-col.col-output {
+  flex: 0 0 212px;
+  border: 1.5px solid var(--accent);
+}
+
+.output-hero-btn {
+  padding: 0;
+  border: 1px solid var(--accent-28);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--accent-05);
+  cursor: pointer;
+  display: block;
+  width: 100%;
+}
+
+.output-hero-btn img {
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  object-fit: cover;
+  display: block;
+}
+
+.out-stats-line {
+  font-size: 10px;
+  color: var(--accent-60);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.out-mini-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.out-mini-metrics > div {
+  padding: 4px 6px;
+  border: 1px solid var(--accent-10);
+  border-radius: 4px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.out-mini-metrics span {
+  color: var(--accent-60);
+  font-weight: 700;
+}
+
+.out-mini-metrics strong {
+  color: var(--accent);
+}
+
+.out-ref-label {
+  margin-top: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent-60);
+  text-align: center;
+  border-top: 1px solid var(--accent-10);
+  padding-top: 6px;
+}
+
+.out-ref-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.out-ref-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: center;
+}
+
+.out-ref-item img {
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--accent-16);
+}
+
+.out-ref-item span {
+  font-size: 9px;
+  color: var(--accent-75);
+  text-align: center;
+  line-height: 1.15;
 }
 
 .col-head {

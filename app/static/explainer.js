@@ -1,10 +1,9 @@
 (() => {
-  const ZDCE_IDS = new Set(["zero_dce_all", "zero_dce_all_046", "zero_dce_low"]);
   const DEFAULT_SHOW = 8;
 
   const state = {
     overview: null,
-    expanded: {},         // layerName -> boolean (show all 32 channels)
+    expanded: {},         // layerName -> boolean (show all channels)
     activeContext: null,  // { modelId, splitId, imageId, clahe, clipLimit, tileSize }
     overviewCtrl: null,
     neuronCtrl: null,
@@ -12,9 +11,9 @@
     modal: {
       open: false,
       kind: "conv",       // "conv" | "le_curve"
-      layer: "e_conv1",
+      layer: "",
       channel: 0,
-      maxChannels: 32,
+      maxChannels: 1,
       y: 0,
       x: 0,
       width: 1,
@@ -26,19 +25,17 @@
   };
 
   const el = {
-    tabCompare: document.getElementById("tab-compare"),
-    tabExplainer: document.getElementById("tab-explainer"),
     expTitle: document.getElementById("exp-title"),
     expSubtitle: document.getElementById("exp-subtitle"),
     expVerify: document.getElementById("exp-verify"),
     expError: document.getElementById("exp-error"),
-    expNonZdce: document.getElementById("exp-non-zdce"),
     expContent: document.getElementById("exp-content"),
     expLoading: document.getElementById("exp-loading"),
-    graphWrap: document.getElementById("zdce-graph-wrap"),
     graphInner: document.getElementById("zdce-graph"),
     linksSvg: document.getElementById("zdce-links"),
     columns: document.getElementById("zdce-columns"),
+    leSection: document.getElementById("le-section"),
+    leSectionTitle: document.getElementById("le-section-title"),
     leStrip: document.getElementById("zdce-le-strip"),
 
     modal: document.getElementById("neuron-modal"),
@@ -57,6 +54,7 @@
     convPreStats: document.getElementById("conv-pre-stats"),
     convPostStats: document.getElementById("conv-post-stats"),
     convPostCaption: document.getElementById("conv-post-caption"),
+    pxKsize: document.getElementById("px-ksize"),
     pxCoord: document.getElementById("px-coord"),
     pxLockPill: document.getElementById("px-lock-pill"),
     pxTerms: document.getElementById("px-terms"),
@@ -95,14 +93,20 @@
     return (v >= 0 ? "+" : "") + v.toFixed(dec);
   }
 
-  function drawSkipConnections() {
+  function fmtMetric(key, val) {
+    if (val === null || val === undefined || Number.isNaN(val)) return "—";
+    if (key === "PSNR") return `${Number(val).toFixed(2)} dB`;
+    return Number(val).toFixed(4);
+  }
+
+  function drawDynamicLinks() {
     const ov = state.overview;
     if (!ov || !el.columns.children.length) {
       el.linksSvg.innerHTML = "";
       return;
     }
     const innerRect = el.graphInner.getBoundingClientRect();
-    const w = Math.max(el.graphInner.scrollWidth, innerRect.width);
+    const w = Math.max(el.graphInner.scrollWidth, el.columns.scrollWidth + 24, innerRect.width);
     const h = Math.max(el.graphInner.scrollHeight, innerRect.height);
     el.linksSvg.setAttribute("viewBox", `0 0 ${w} ${h}`);
     el.linksSvg.setAttribute("width", String(w));
@@ -110,9 +114,10 @@
 
     const getBox = (name) => el.columns.querySelector(`[data-layer-col="${name}"]`);
     const parts = [];
+    const order = ["input", ...ov.layers.map((l) => l.name), "output"];
+    const orderIdx = Object.fromEntries(order.map((nm, i) => [nm, i]));
 
-    // Main horizontal flow connectors between adjacent columns
-    const order = ["input", ...ov.layers.map((l) => l.name)];
+    // Draw main flow lines between adjacent columns (always crisp!)
     for (let i = 0; i < order.length - 1; i++) {
       const a = getBox(order[i]);
       const b = getBox(order[i + 1]);
@@ -121,50 +126,60 @@
       const rb = b.getBoundingClientRect();
       const x1 = ra.right - innerRect.left;
       const x2 = rb.left - innerRect.left;
-      const y = (ra.top - innerRect.top) + 46;
+      const y = (ra.top - innerRect.top) + 48;
       parts.push(`<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" class="link-main" />`);
+      parts.push(`<polygon points="${x2 - 6},${y - 3.5} ${x2 - 6},${y + 3.5} ${x2},${y}" class="link-dot" />`);
     }
 
-    // 3 symmetric skip concatenation arcs: x3->e_conv5, x2->e_conv6, x1->e_conv7
-    const skips = [
-      { from: "e_conv3", to: "e_conv5", arch: 26, label: "cat(x₃, x₄)" },
-      { from: "e_conv2", to: "e_conv6", arch: 50, label: "cat(x₂, x₅)" },
-      { from: "e_conv1", to: "e_conv7", arch: 74, label: "cat(x₁, x₆)" },
-    ];
-    skips.forEach((sk) => {
+    // Draw dynamically discovered skip concatenation arcs (sorted by span so they never collide)
+    const skips = (ov.links || [])
+      .filter((lk) => lk.kind === "skip" && getBox(lk.from) && getBox(lk.to))
+      .sort((a, b) => {
+        const sa = Math.abs((orderIdx[a.to] ?? 0) - (orderIdx[a.from] ?? 0));
+        const sb = Math.abs((orderIdx[b.to] ?? 0) - (orderIdx[b.from] ?? 0));
+        return sa - sb;
+      });
+
+    skips.forEach((sk, si) => {
       const a = getBox(sk.from);
       const b = getBox(sk.to);
-      if (!a || !b) return;
       const ra = a.getBoundingClientRect();
       const rb = b.getBoundingClientRect();
       const x1 = ra.left + ra.width / 2 - innerRect.left;
       const y1 = ra.top - innerRect.top;
       const x2 = rb.left + rb.width / 2 - innerRect.left;
       const y2 = rb.top - innerRect.top;
-      const cy = Math.max(8, Math.min(y1, y2) - sk.arch);
+      const arch = 24 + si * 22;
+      const cy = Math.max(8, Math.min(y1, y2) - arch);
       parts.push(
         `<path d="M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}" class="link-skip" />` +
         `<circle cx="${x1}" cy="${y1}" r="3" class="link-dot" />` +
         `<polygon points="${x2 - 4},${y2 - 7} ${x2 + 4},${y2 - 7} ${x2},${y2}" class="link-dot" />` +
-        `<text x="${(x1 + x2) / 2}" y="${cy + 11}" text-anchor="middle" class="link-label">${sk.label}</text>`
+        `<text x="${(x1 + x2) / 2}" y="${cy + 10}" text-anchor="middle" class="link-label">${sk.label || `cat ${sk.from}`}</text>`
       );
     });
 
+    // Dynamic top padding to keep skip arcs completely visible
+    const neededTop = Math.max(20, skips.length * 24 + 28);
+    el.graphInner.style.paddingTop = `${neededTop}px`;
     el.linksSvg.innerHTML = parts.join("");
   }
 
   function renderOverview(ov) {
     state.overview = ov;
-    el.expTitle.textContent = `Kiến trúc ${ov.model.label} (7 lớp Conv2d + LE-curve × 8)`;
+    const skipCount = (ov.links || []).filter((l) => l.kind === "skip").length;
+    el.expTitle.textContent = `${ov.model.label} — ${ov.layers.length} lớp Conv2d${skipCount ? ` · ${skipCount} skip` : ""}${ov.le_steps.length ? ` · LE-curve ×${ov.le_steps.length - 1}` : ""}`;
     const sizeText = ov.image.resized
       ? `${ov.image.width}×${ov.image.height} (gốc ${ov.image.orig_width}×${ov.image.orig_height})`
       : `${ov.image.width}×${ov.image.height}`;
     el.expSubtitle.textContent = `Ảnh #${ov.image.id} (${ov.image.low_name}) · ${sizeText} · ${ov.elapsed_ms.toFixed(0)} ms${ov.cache_hit ? " (cache)" : ""}`;
-    el.expVerify.textContent = `Kiểm chứng PyTorch: Δ = ${ov.verify_diff.toExponential(1)}`;
+    el.expVerify.textContent = ov.le_steps.length
+      ? `LE-curve Δ = ${ov.verify_diff.toExponential(1)}`
+      : `${ov.model.params.toLocaleString("vi-VN")} tham số`;
 
     const frag = document.createDocumentFragment();
 
-    // Column 0: Input (RGB)
+    // Column 0: Input (RGB + R/G/B grayscale channels)
     const inpCol = document.createElement("div");
     inpCol.className = "layer-col";
     inpCol.dataset.layerCol = "input";
@@ -185,12 +200,14 @@
       tile.className = "fmap-tile static";
       tile.title = `Kênh ${ch.label} | min=${ch.stats.min}, mean=${ch.stats.mean}, max=${ch.stats.max}`;
       tile.innerHTML = `<img src="${ch.thumb}" alt="${ch.label}" /><span>${ch.label}</span>`;
-      tile.addEventListener("click", () => openNeuronModal("e_conv1", 0));
+      tile.addEventListener("click", () => {
+        if (ov.layers.length) openNeuronModal(ov.layers[0].name, 0);
+      });
       inpList.appendChild(tile);
     });
     frag.appendChild(inpCol);
 
-    // Layer columns: e_conv1 .. e_conv7
+    // Dynamic Conv2d layer columns
     ov.layers.forEach((layer) => {
       const col = document.createElement("div");
       col.className = "layer-col";
@@ -198,13 +215,15 @@
       const isExpanded = !!state.expanded[layer.name];
       const showCount = isExpanded ? layer.out_channels : Math.min(DEFAULT_SHOW, layer.out_channels);
       const visibleIndices = layer.top_order.slice(0, showCount);
-      const hasSkip = !!layer.skip_src;
+      const [kh, kw] = layer.kernel_size;
+      const [sh, sw] = layer.spatial_shape;
+      const grpTag = layer.groups > 1 ? ` · g=${layer.groups}` : "";
 
       col.innerHTML = `
         <div class="col-head">
-          <span class="col-name">${layer.label}${hasSkip ? ' <em class="tag-cat">+cat</em>' : ""}</span>
-          <span class="col-meta">${layer.in_channels}→${layer.out_channels} · ${layer.activation}</span>
-          <span class="col-stats">μ=${fmt(layer.stats.mean, 3)} · 0%=${layer.stats.zero_pct.toFixed(0)}</span>
+          <span class="col-name" title="${layer.name}">${layer.label}${layer.has_skip ? ' <em class="tag-cat">+cat</em>' : ""}</span>
+          <span class="col-meta">${layer.in_channels}→${layer.out_channels} · ${kh}×${kw}${grpTag} · ${layer.activation}</span>
+          <span class="col-stats">${sh}×${sw} · μ=${fmt(layer.stats.mean, 3)}</span>
         </div>
         <div class="fmap-list ${isExpanded ? "expanded" : ""}"></div>
       `;
@@ -237,73 +256,112 @@
       frag.appendChild(col);
     });
 
+    // Final Column: Dedicated Model Output right after the last layer!
+    const out = ov.output;
+    const outCol = document.createElement("div");
+    outCol.className = "layer-col col-output";
+    outCol.dataset.layerCol = "output";
+    const m = out.metrics || {};
+    const refClaheHtml = out.clahe_thumb
+      ? `<div class="out-ref-item"><img src="${out.clahe_thumb}" alt="CLAHE" /><span>${out.clahe_label}</span></div>`
+      : "";
+
+    outCol.innerHTML = `
+      <div class="col-head">
+        <span class="col-name">Output (mô hình)</span>
+        <span class="col-meta">${out.stage_label}</span>
+        <span class="col-stats">(${out.shape.join(", ")}) · μ=${fmt(out.stats.mean, 3)}</span>
+      </div>
+      <button type="button" class="output-hero-btn" title="${out.has_le_curve ? "Bấm để soi đường cong LE-curve" : "Đầu ra trực tiếp của mô hình"}">
+        <img src="${out.thumb}" alt="Model Output RGB" />
+      </button>
+      <div class="out-stats-line">min=${out.stats.min} · max=${out.stats.max}</div>
+      <div class="out-mini-metrics">
+        <div><span>MLI</span><strong>${fmtMetric("MLI", m.MLI)}</strong></div>
+        <div><span>CI</span><strong>${fmtMetric("CI", m.CI)}</strong></div>
+        <div><span>E</span><strong>${fmtMetric("E", m.E)}</strong></div>
+        <div><span>AG</span><strong>${fmtMetric("AG", m.AG)}</strong></div>
+        <div><span>PSNR</span><strong>${fmtMetric("PSNR", m.PSNR)}</strong></div>
+        <div><span>SSIM</span><strong>${fmtMetric("SSIM", m.SSIM)}</strong></div>
+      </div>
+      <div class="out-ref-label">Tham chiếu</div>
+      <div class="out-ref-grid">
+        ${refClaheHtml}
+        <div class="out-ref-item"><img src="${out.gt_thumb}" alt="Ground Truth" /><span>Ground Truth</span></div>
+      </div>
+    `;
+    const heroBtn = outCol.querySelector(".output-hero-btn");
+    heroBtn.addEventListener("click", () => {
+      if (out.has_le_curve) {
+        openLeModal(ov.le_steps.length - 1);
+      }
+    });
+    frag.appendChild(outCol);
+
     el.columns.innerHTML = "";
     el.columns.appendChild(frag);
 
-    // Render LE-curve progression strip: I_0 .. I_8 (+ CLAHE)
-    const leFrag = document.createDocumentFragment();
-    ov.le_steps.forEach((st, idx) => {
-      const card = document.createElement("button");
-      card.type = "button";
-      card.className = "le-card";
-      const alphaHtml = idx > 0
-        ? `<div class="le-alpha-mini"><img src="${ov.alpha_maps[idx - 1].thumb}" alt="alpha ${idx}" /><span>α<sub>${idx}</sub></span></div>`
-        : `<div class="le-alpha-mini placeholder"><span>Gốc</span></div>`;
-      card.innerHTML = `
-        <img class="le-main-img" src="${st.thumb}" alt="${st.label}" />
-        <div class="le-card-foot">
-          <div>
-            <strong>${st.label}</strong>
-            <span class="meta-text">mean=${fmt(st.mean, 3)}</span>
+    // Optional LE-curve progression strip (shown only when model has LE-curve)
+    if (ov.le_steps && ov.le_steps.length > 0) {
+      el.leSection.hidden = false;
+      el.leSectionTitle.textContent = `Chuỗi đường cong tăng cường ánh sáng LE-curve (${ov.le_steps.length - 1} vòng lặp)`;
+      const leFrag = document.createDocumentFragment();
+      ov.le_steps.forEach((st, idx) => {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "le-card";
+        const alphaHtml = idx > 0
+          ? `<div class="le-alpha-mini"><img src="${ov.alpha_maps[idx - 1].thumb}" alt="alpha ${idx}" /><span>α<sub>${idx}</sub></span></div>`
+          : `<div class="le-alpha-mini placeholder"><span>Gốc</span></div>`;
+        card.innerHTML = `
+          <img class="le-main-img" src="${st.thumb}" alt="${st.label}" />
+          <div class="le-card-foot">
+            <div>
+              <strong>${st.label}</strong>
+              <span class="meta-text">mean=${fmt(st.mean, 3)}</span>
+            </div>
+            ${alphaHtml}
           </div>
-          ${alphaHtml}
-        </div>
-      `;
-      card.addEventListener("click", () => openLeModal(idx));
-      leFrag.appendChild(card);
+        `;
+        card.addEventListener("click", () => openLeModal(idx));
+        leFrag.appendChild(card);
 
-      if (idx < ov.le_steps.length - 1 || ov.final_clahe) {
-        const arr = document.createElement("span");
-        arr.className = "le-arrow";
-        arr.textContent = "→";
-        leFrag.appendChild(arr);
+        if (idx < ov.le_steps.length - 1 || ov.final_clahe) {
+          const arr = document.createElement("span");
+          arr.className = "le-arrow";
+          arr.textContent = "→";
+          leFrag.appendChild(arr);
+        }
+      });
+
+      if (ov.final_clahe) {
+        const cCard = document.createElement("div");
+        cCard.className = "le-card final";
+        cCard.innerHTML = `
+          <img class="le-main-img" src="${ov.final_clahe.thumb}" alt="CLAHE output" />
+          <div class="le-card-foot">
+            <div>
+              <strong>${ov.final_clahe.label}</strong>
+              <span class="meta-text">mean=${fmt(ov.final_clahe.mean, 3)}</span>
+            </div>
+            <div class="le-alpha-mini placeholder"><span>L*</span></div>
+          </div>
+        `;
+        leFrag.appendChild(cCard);
       }
-    });
-
-    if (ov.final_clahe) {
-      const cCard = document.createElement("div");
-      cCard.className = "le-card final";
-      cCard.innerHTML = `
-        <img class="le-main-img" src="${ov.final_clahe.thumb}" alt="CLAHE output" />
-        <div class="le-card-foot">
-          <div>
-            <strong>${ov.final_clahe.label}</strong>
-            <span class="meta-text">mean=${fmt(ov.final_clahe.mean, 3)}</span>
-          </div>
-          <div class="le-alpha-mini placeholder"><span>L*</span></div>
-        </div>
-      `;
-      leFrag.appendChild(cCard);
+      el.leStrip.innerHTML = "";
+      el.leStrip.appendChild(leFrag);
+    } else {
+      el.leSection.hidden = true;
+      el.leStrip.innerHTML = "";
     }
 
-    el.leStrip.innerHTML = "";
-    el.leStrip.appendChild(leFrag);
-
-    requestAnimationFrame(drawSkipConnections);
+    requestAnimationFrame(() => requestAnimationFrame(drawDynamicLinks));
   }
 
   async function refresh(ctx) {
     state.activeContext = ctx;
     if (!ctx || !ctx.modelId || !ctx.imageId) return;
-
-    if (!ZDCE_IDS.has(ctx.modelId)) {
-      el.expNonZdce.hidden = false;
-      el.expContent.hidden = true;
-      showErr("");
-      return;
-    }
-
-    el.expNonZdce.hidden = true;
     el.expContent.hidden = false;
     showErr("");
 
@@ -313,7 +371,7 @@
     el.expLoading.hidden = false;
 
     try {
-      const res = await fetch("/api/zdce/overview", {
+      const res = await fetch("/api/inspect/overview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: ctrl.signal,
@@ -331,7 +389,7 @@
       renderOverview(data);
     } catch (err) {
       if (err.name === "AbortError") return;
-      showErr(`Không thể trích xuất lớp Zero-DCE: ${err.message}`);
+      showErr(`Không thể trích xuất lớp mô hình: ${err.message}`);
     } finally {
       if (state.overviewCtrl === ctrl) {
         el.expLoading.hidden = true;
@@ -351,20 +409,18 @@
     });
   }
 
-  function renderKernelGrid(kernel, patch, highlightClass) {
+  function renderKernelGrid(kernel, patch) {
+    const kh = kernel.length;
+    const kw = kh ? kernel[0].length : 1;
     const wrap = document.createElement("div");
     wrap.className = "k3x3";
-    const maxAbs = Math.max(
-      1e-4,
-      ...kernel.flat().map((v) => Math.abs(v))
-    );
-    for (let r = 0; r < 3; r++) {
-      for (let c = 0; c < 3; c++) {
+    wrap.style.gridTemplateColumns = `repeat(${kw}, minmax(0, 1fr))`;
+    const maxAbs = Math.max(1e-4, ...kernel.flat().map((v) => Math.abs(v)));
+    for (let r = 0; r < kh; r++) {
+      for (let c = 0; c < kw; c++) {
         const kv = kernel[r][c];
         const cell = document.createElement("div");
-        const cls = kv >= 0 ? "pos" : "neg";
-        cell.className = `kcell ${cls} ${highlightClass || ""}`;
-        // Neutral grayscale for raw kernel weights: negative=dark gray, 0=mid, positive=white
+        cell.className = `kcell ${kv >= 0 ? "pos" : "neg"}`;
         const t = Math.max(0, Math.min(1, (kv / maxAbs + 1) * 0.5));
         const g = Math.round(t * 255);
         cell.style.background = `rgb(${g}, ${g}, ${g})`;
@@ -379,7 +435,9 @@
   }
 
   function renderConvPixelMath(pm) {
-    el.pxCoord.textContent = `(y=${pm.y}, x=${pm.x})${pm.is_border ? " · biên pad=0" : ""}`;
+    const [kh, kw] = pm.kernel_size || [3, 3];
+    el.pxKsize.textContent = `${kh}×${kw}`;
+    el.pxCoord.textContent = `(y=${pm.y}, x=${pm.x})${pm.is_border ? " · biên pad" : ""}`;
     el.pxLockPill.textContent = state.modal.locked ? "Đang khóa · bấm để đổi" : "Đang rê chuột";
     syncPixelCursors();
 
@@ -395,15 +453,14 @@
         <div class="term-grids"></div>
         <div class="term-sum">Σ(P⊙W) = <strong>${fmtSigned(tm.partial_sum, 5)}</strong></div>
       `;
-      const tg = card.querySelector(".term-grids");
-      tg.appendChild(renderKernelGrid(tm.kernel, tm.patch));
+      card.querySelector(".term-grids").appendChild(renderKernelGrid(tm.kernel, tm.patch));
       frag.appendChild(card);
     });
     el.pxTerms.innerHTML = "";
     el.pxTerms.appendChild(frag);
 
     const restText = pm.total_channels > pm.shown_channels
-      ? ` + (${pm.total_channels - pm.shown_channels} kênh còn lại: ${fmtSigned(pm.rest_sum, 5)})`
+      ? ` + (${pm.total_channels - pm.shown_channels} kênh còn lại trong nhóm: ${fmtSigned(pm.rest_sum, 5)})`
       : "";
     el.pxEquation.innerHTML =
       `Top-${pm.shown_channels}: <strong>${fmtSigned(pm.shown_sum, 5)}</strong>${restText}` +
@@ -414,13 +471,13 @@
   }
 
   function renderLePixelMath(pm) {
+    const nIters = pm.n_iters || pm.steps.length;
     el.lePxCoord.textContent = `(y=${pm.y}, x=${pm.x})`;
     syncPixelCursors();
     el.leRgbSummary.textContent =
       `RGB: (${pm.input_u8.join(", ")}) → (${pm.output_u8.join(", ")})  |  ` +
       `[${pm.input_rgb.map((v) => v.toFixed(3)).join(", ")}] → [${pm.output_rgb.map((v) => v.toFixed(3)).join(", ")}]`;
 
-    // Build table of 8 iterations
     el.leTbody.innerHTML = pm.steps.map((s) => `
       <tr>
         <td><strong>${s.n}</strong></td>
@@ -430,17 +487,16 @@
       </tr>
     `).join("");
 
-    // Render crisp SVG curve I_0 -> I_8 for R, G, B (strict 2-color styling via dash patterns!)
     const W = 420, H = 220, padL = 42, padR = 16, padT = 16, padB = 30;
     const pw = W - padL - padR, ph = H - padT - padB;
-    const sx = (n) => padL + (n / 8) * pw;
+    const sx = (n) => padL + (n / Math.max(1, nIters)) * pw;
     const sy = (v) => padT + (1 - Math.max(0, Math.min(1, v))) * ph;
 
     const grid = [0, 0.25, 0.5, 0.75, 1.0].map((v) =>
       `<line x1="${padL}" y1="${sy(v)}" x2="${W - padR}" y2="${sy(v)}" class="le-grid" />` +
       `<text x="${padL - 6}" y="${sy(v) + 4}" text-anchor="end" class="le-axis-txt">${v.toFixed(2)}</text>`
     ).join("");
-    const xTicks = [0, 1, 2, 3, 4, 5, 6, 7, 8].map((n) =>
+    const xTicks = Array.from({ length: nIters + 1 }, (_, n) =>
       `<text x="${sx(n)}" y="${H - 10}" text-anchor="middle" class="le-axis-txt">${n}</text>`
     ).join("");
 
@@ -473,7 +529,7 @@
     state.pixelCtrl = ctrl;
 
     try {
-      const res = await fetch("/api/zdce/pixel", {
+      const res = await fetch("/api/inspect/pixel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: ctrl.signal,
@@ -501,12 +557,16 @@
   function renderConvDetail(d) {
     el.convDetail.hidden = false;
     el.leDetail.hidden = true;
+    const [kh, kw] = d.kernel_size;
+    const [sh, sw] = d.stride;
+    const [ph, pw] = d.padding;
     el.modalTitle.textContent = `${d.layer} · ${d.channel_label} (${d.activation})`;
     el.modalSubtitle.textContent =
-      `in=${d.in_channels} kênh${d.skip_src ? ` (cat ${d.skip_src} + ${d.main_src})` : ""} · kernel 3×3 · bias = ${fmtSigned(d.bias, 6)}`;
-    el.convInNote.textContent = d.layer === "e_conv1"
-      ? "(đủ 3 kênh RGB)"
-      : `(top-${d.inputs.length}/${d.in_channels} theo độ lớn ‖W‖₂)`;
+      `in=${d.in_channels}${d.skip_src ? ` (skip: ${d.skip_src})` : ""} · kernel=${kh}×${kw} · s=${sh}×${sw} · p=${ph}×${pw}` +
+      `${d.groups > 1 ? ` · groups=${d.groups}` : ""} · out=${d.height}×${d.width} · bias=${fmtSigned(d.bias, 6)}`;
+    el.convInNote.textContent = d.in_per_group <= 3
+      ? `(đủ ${d.in_per_group} kênh đầu vào trong nhóm)`
+      : `(top-${d.inputs.length}/${d.in_per_group} theo độ lớn ‖W‖₂)`;
     el.convPostCaption.textContent = `Sau ${d.activation}`;
     el.convPreImg.src = d.pre_png;
     el.convPostImg.src = d.post_png;
@@ -536,7 +596,7 @@
   function renderLeDetail(d) {
     el.convDetail.hidden = true;
     el.leDetail.hidden = false;
-    el.modalTitle.textContent = `LE-curve · Bước I${d.step}`;
+    el.modalTitle.textContent = `LE-curve · Bước I${d.step} / ${d.n_iters}`;
     el.modalSubtitle.textContent = `Iₙ = Iₙ₋₁ + αₙ ⊙ (Iₙ₋₁² − Iₙ₋₁) · bấm lên bất kỳ ảnh nào để xem đường cong RGB tại pixel đó`;
     el.leI0Img.src = d.i0_png;
     el.leAlphaImg.src = d.alpha_png;
@@ -547,7 +607,7 @@
 
   async function openNeuronModal(layerName, channel) {
     const ctx = state.activeContext;
-    if (!ctx || !ZDCE_IDS.has(ctx.modelId)) return;
+    if (!ctx) return;
     if (state.neuronCtrl) state.neuronCtrl.abort();
     const ctrl = new AbortController();
     state.neuronCtrl = ctrl;
@@ -561,7 +621,7 @@
     el.modalLoading.hidden = false;
 
     try {
-      const res = await fetch("/api/zdce/neuron", {
+      const res = await fetch("/api/inspect/neuron", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: ctrl.signal,
@@ -596,7 +656,7 @@
 
   async function openLeModal(step) {
     const ctx = state.activeContext;
-    if (!ctx || !ZDCE_IDS.has(ctx.modelId)) return;
+    if (!ctx) return;
     if (state.neuronCtrl) state.neuronCtrl.abort();
     const ctrl = new AbortController();
     state.neuronCtrl = ctrl;
@@ -605,13 +665,12 @@
     state.modal.kind = "le_curve";
     state.modal.layer = "le_curve";
     state.modal.channel = step;
-    state.modal.maxChannels = 9;
     state.modal.locked = true;
     el.modal.hidden = false;
     el.modalLoading.hidden = false;
 
     try {
-      const res = await fetch("/api/zdce/neuron", {
+      const res = await fetch("/api/inspect/neuron", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: ctrl.signal,
@@ -625,6 +684,7 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      state.modal.maxChannels = data.n_iters + 1;
       state.modal.width = data.width;
       state.modal.height = data.height;
       state.modal.y = Math.floor(data.height / 2);
@@ -651,17 +711,12 @@
 
   function stepChannel(delta) {
     if (!state.modal.open) return;
-    if (state.modal.kind === "le_curve") {
-      const next = (state.modal.channel + delta + 9) % 9;
-      openLeModal(next);
-    } else {
-      const n = state.modal.maxChannels;
-      const next = (state.modal.channel + delta + n) % n;
-      openNeuronModal(state.modal.layer, next);
-    }
+    const n = Math.max(1, state.modal.maxChannels);
+    const next = (state.modal.channel + delta + n) % n;
+    if (state.modal.kind === "le_curve") openLeModal(next);
+    else openNeuronModal(state.modal.layer, next);
   }
 
-  // Bind interactive pixel picking on all .interactive-map boxes
   el.modal.querySelectorAll(".interactive-map").forEach((box) => {
     const computeCoords = (evt) => {
       const img = box.querySelector("img");
@@ -675,7 +730,6 @@
         y: Math.floor(fy * state.modal.height),
       };
     };
-
     box.addEventListener("click", (evt) => {
       const pt = computeCoords(evt);
       if (!pt) return;
@@ -684,7 +738,6 @@
       state.modal.locked = true;
       fetchPixelMath();
     });
-
     box.addEventListener("mousemove", (evt) => {
       if (state.modal.locked) return;
       const pt = computeCoords(evt);
@@ -710,13 +763,13 @@
   });
 
   window.addEventListener("resize", () => {
-    if (state.overview) requestAnimationFrame(drawSkipConnections);
+    if (state.overview) requestAnimationFrame(drawDynamicLinks);
   });
 
   window.ZDCEExplainer = {
     refresh,
-    drawSkipConnections,
+    drawSkipConnections: drawDynamicLinks,
     closeModal,
-    isZeroDCE: (id) => ZDCE_IDS.has(id),
+    isZeroDCE: () => true,
   };
 })();

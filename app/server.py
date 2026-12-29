@@ -21,12 +21,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.inference import LLIEEngine
-from app.explainer import ZeroDCEExplainer
+from app.explainer import DynamicModelExplainer
 
 VALID_TILES = {2, 4, 8, 12, 16}
 
 
-def make_handler(engine: LLIEEngine, explainer: ZeroDCEExplainer):
+def make_handler(engine: LLIEEngine, explainer: DynamicModelExplainer):
     class LLIEHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             # Keep terminal log clean and compact
@@ -114,7 +114,12 @@ def make_handler(engine: LLIEEngine, explainer: ZeroDCEExplainer):
 
         def do_POST(self):
             parsed = urlparse(self.path)
-            if parsed.path not in ("/api/enhance", "/api/zdce/overview", "/api/zdce/neuron", "/api/zdce/pixel"):
+            valid_post = {
+                "/api/enhance",
+                "/api/inspect/overview", "/api/inspect/neuron", "/api/inspect/pixel",
+                "/api/zdce/overview", "/api/zdce/neuron", "/api/zdce/pixel",
+            }
+            if parsed.path not in valid_post:
                 return self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -146,7 +151,7 @@ def make_handler(engine: LLIEEngine, explainer: ZeroDCEExplainer):
                     )
                     return self._send_json(result)
 
-                if parsed.path == "/api/zdce/overview":
+                if parsed.path in ("/api/inspect/overview", "/api/zdce/overview"):
                     clahe = bool(payload.get("clahe", True))
                     clip_limit = float(payload.get("clip_limit", 2.0))
                     tile_size = int(payload.get("tile_size", 8))
@@ -164,7 +169,7 @@ def make_handler(engine: LLIEEngine, explainer: ZeroDCEExplainer):
                     )
                     return self._send_json(result)
 
-                if parsed.path == "/api/zdce/neuron":
+                if parsed.path in ("/api/inspect/neuron", "/api/zdce/neuron"):
                     layer_name = str(payload.get("layer", "e_conv1"))
                     channel = int(payload.get("channel", 0))
                     top_k = int(payload.get("top_k", 6))
@@ -178,7 +183,7 @@ def make_handler(engine: LLIEEngine, explainer: ZeroDCEExplainer):
                     )
                     return self._send_json(result)
 
-                if parsed.path == "/api/zdce/pixel":
+                if parsed.path in ("/api/inspect/pixel", "/api/zdce/pixel"):
                     layer_name = str(payload.get("layer", "e_conv1"))
                     channel = int(payload.get("channel", 0))
                     y = int(payload.get("y", 0))
@@ -215,7 +220,7 @@ def main():
     args = parser.parse_args()
 
     engine = LLIEEngine(device=args.device, max_side=args.max_side)
-    explainer = ZeroDCEExplainer(engine, cache_limit=2)
+    explainer = DynamicModelExplainer(engine, cache_limit=2)
     meta = engine.get_meta()
     print(f"LLIE Visualizer starting on http://{args.host}:{args.port}")
     print(f"Device: {meta['device']} ({meta['device_name']}) | max_side={meta['max_side']}, multiple_of={meta['multiple_of']}")

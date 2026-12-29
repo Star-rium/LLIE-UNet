@@ -18,7 +18,7 @@
 
     <div class="mode-tabs" role="tablist" aria-label="Chế độ hiển thị">
       <button type="button" id="tab-compare" class="tab-btn active" role="tab" aria-selected="true">Đối chiếu</button>
-      <button type="button" id="tab-explainer" class="tab-btn" role="tab" aria-selected="false">Soi lớp Zero-DCE</button>
+      <button type="button" id="tab-explainer" class="tab-btn" role="tab" aria-selected="false">Soi lớp mạng</button>
     </div>
 
     <div class="topbar-controls">
@@ -175,16 +175,16 @@
           </dl>
         </div>
 
-        <button type="button" id="open-explainer-btn" class="btn-primary">Soi từng lớp Zero-DCE →</button>
+        <button type="button" id="open-explainer-btn" class="btn-primary">Soi từng lớp mô hình →</button>
       </div>
     </aside>
 
-    <!-- MODE 2: CNN-Explainer-style Zero-DCE Layer Inspector -->
+    <!-- MODE 2: Dynamic CNN-Explainer Layer Inspector (works for ANY model!) -->
     <section id="explainer-stage" class="explainer-stage" hidden>
       <div class="exp-toolbar">
         <div class="exp-summary">
-          <h2 id="exp-title">Kiến trúc DCE-Net (7 lớp tích chập + LE-curve × 8)</h2>
-          <span id="exp-subtitle" class="meta-text">Chọn 1 kênh bất kỳ để soi trọng số 3×3 và phép tính tại từng pixel</span>
+          <h2 id="exp-title">Kiến trúc mô hình (tự động phát hiện qua forward hook)</h2>
+          <span id="exp-subtitle" class="meta-text">Chọn 1 kênh bất kỳ để soi trọng số kernel và phép tính tại từng pixel</span>
         </div>
         <div class="exp-actions">
           <span id="exp-verify" class="pill pill-outline">—</span>
@@ -194,17 +194,12 @@
 
       <div id="exp-error" class="error-banner" hidden></div>
 
-      <div id="exp-non-zdce" class="exp-empty" hidden>
-        <p>Chế độ soi từng lớp tích chập chỉ áp dụng cho <strong>Zero-DCE</strong> (hiện đang chọn mô hình khác).</p>
-        <button type="button" id="exp-switch-zdce" class="btn-primary">Chuyển sang Zero-DCE (All, E=0.6)</button>
-      </div>
-
       <div id="exp-content" class="exp-content">
         <div class="exp-legend">
-          <span class="leg-item"><span class="leg-swatch solid"></span> Luồng chính (<code>Conv2d 3×3 → ReLU/Tanh</code>)</span>
+          <span class="leg-item"><span class="leg-swatch solid"></span> Luồng chính (<code>Conv2d → Act</code>)</span>
           <span class="leg-item"><span class="leg-swatch dashed"></span> Ghép kênh đối xứng (<code>torch.cat</code>)</span>
           <span class="leg-item"><span class="leg-swatch grad"></span> Feature map gốc (thang xám): đen (0 / âm) → trắng (cao)</span>
-          <span class="exp-tip">Bấm vào bất kỳ ô kênh hoặc bước I<sub>n</sub> nào để mở chi tiết phép tính</span>
+          <span class="exp-tip">Bấm vào bất kỳ ô kênh, Output hoặc bước I<sub>n</sub> nào để soi chi tiết</span>
         </div>
 
         <div id="zdce-graph-wrap" class="graph-wrap">
@@ -217,10 +212,10 @@
           </div>
         </div>
 
-        <div class="le-section">
+        <div id="le-section" class="le-section" hidden>
           <div class="le-head">
             <div>
-              <h3>Chuỗi đường cong tăng cường ánh sáng LE-curve (8 vòng lặp)</h3>
+              <h3 id="le-section-title">Chuỗi đường cong tăng cường ánh sáng LE-curve</h3>
               <span class="meta-text">I<sub>n</sub> = I<sub>n−1</sub> + α<sub>n</sub> ⊙ (I<sub>n−1</sub>² − I<sub>n−1</sub>) — bấm vào I<sub>n</sub> hoặc α<sub>n</sub> để soi đồ thị &amp; bảng số theo pixel</span>
             </div>
           </div>
@@ -283,7 +278,7 @@
 
           <div class="math-box">
             <div class="math-head">
-              <span class="section-mini-title">Phép tính tích chập 3×3 trực tiếp tại pixel <strong id="px-coord">(y, x)</strong></span>
+              <span class="section-mini-title">Phép tính tích chập <span id="px-ksize">k×k</span> trực tiếp tại pixel <strong id="px-coord">(y, x)</strong></span>
               <span id="px-lock-pill" class="pill pill-outline">Đang khóa · bấm lên ảnh để đổi</span>
             </div>
             <div id="px-terms" class="px-terms"></div>

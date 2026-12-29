@@ -328,13 +328,15 @@
   el.tabExplainer.addEventListener("click", () => setMode("explainer"));
   el.openExplainerBtn.addEventListener("click", () => setMode("explainer"));
   el.expBackBtn.addEventListener("click", () => setMode("compare"));
-  el.expSwitchZdce.addEventListener("click", () => {
-    state.modelId = "zero_dce_all";
-    el.modelSelect.value = state.modelId;
-    updateModelInfo(state.modelsById[state.modelId]);
-    runEnhance();
-    refreshExplainer();
-  });
+  if (el.expSwitchZdce) {
+    el.expSwitchZdce.addEventListener("click", () => {
+      state.modelId = "zero_dce_all";
+      el.modelSelect.value = state.modelId;
+      updateModelInfo(state.modelsById[state.modelId]);
+      runEnhance();
+      refreshExplainer();
+    });
+  }
 
   el.modelSelect.addEventListener("change", () => {
     state.modelId = el.modelSelect.value;

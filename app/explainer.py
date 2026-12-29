@@ -1,7 +1,9 @@
-"""CNN-Explainer-style layer, kernel, and pixel-level inspector for Zero-DCE.
+"""Dynamic PyTorch forward-hook explainer for ANY LLIE Conv2d architecture.
 
-Reuses LLIEEngine's model loader, LOLv2Dataset._resize_image, and train.apply_clahe
-without modifying any core repository code or checkpoints.
+Automatically discovers executed Conv2d layers, activation functions,
+torch.cat skip connections, kernel/stride/padding/dilation/groups parameters,
+optional Zero-DCE LE-curve iterations (for any n_iters), and final model output
+without hardcoding layer names, channel counts, or model types.
 """
 from __future__ import annotations
 
@@ -14,97 +16,16 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from PIL import Image
 
-from app.inference import LLIEEngine, MODEL_REGISTRY, _load_pil_rgb, _pil_to_tensor
-from src.models.z_dce import ZeroDCE
+from app.inference import LLIEEngine, _load_pil_rgb, _pil_to_tensor, _round_metrics
+from src.metrics import calculate_fidelity, calculate_metrics
 from train import apply_clahe
 
 
-ZERO_DCE_MODELS = {
-    mid for mid, info in MODEL_REGISTRY.items() if info["cls"] is ZeroDCE
-}
-
-# Ordered layer specifications matching src/models/z_dce.py verbatim
-LAYER_SPECS: OrderedDict[str, Dict] = OrderedDict([
-    ("e_conv1", {
-        "name": "e_conv1",
-        "label": "e_conv1",
-        "activation": "ReLU",
-        "in_channels": 3,
-        "out_channels": 32,
-        "main_src": "input",
-        "skip_src": None,
-        "skip_count": 0,
-        "input_labels": ["R", "G", "B"],
-    }),
-    ("e_conv2", {
-        "name": "e_conv2",
-        "label": "e_conv2",
-        "activation": "ReLU",
-        "in_channels": 32,
-        "out_channels": 32,
-        "main_src": "e_conv1",
-        "skip_src": None,
-        "skip_count": 0,
-    }),
-    ("e_conv3", {
-        "name": "e_conv3",
-        "label": "e_conv3",
-        "activation": "ReLU",
-        "in_channels": 32,
-        "out_channels": 32,
-        "main_src": "e_conv2",
-        "skip_src": None,
-        "skip_count": 0,
-    }),
-    ("e_conv4", {
-        "name": "e_conv4",
-        "label": "e_conv4",
-        "activation": "ReLU",
-        "in_channels": 32,
-        "out_channels": 32,
-        "main_src": "e_conv3",
-        "skip_src": None,
-        "skip_count": 0,
-    }),
-    ("e_conv5", {
-        "name": "e_conv5",
-        "label": "e_conv5",
-        "activation": "ReLU",
-        "in_channels": 64,
-        "out_channels": 32,
-        "main_src": "e_conv4",
-        "skip_src": "e_conv3",
-        "skip_count": 32,  # torch.cat([x3, x4], dim=1)
-    }),
-    ("e_conv6", {
-        "name": "e_conv6",
-        "label": "e_conv6",
-        "activation": "ReLU",
-        "in_channels": 64,
-        "out_channels": 32,
-        "main_src": "e_conv5",
-        "skip_src": "e_conv2",
-        "skip_count": 32,  # torch.cat([x2, x5], dim=1)
-    }),
-    ("e_conv7", {
-        "name": "e_conv7",
-        "label": "e_conv7",
-        "activation": "Tanh",
-        "in_channels": 64,
-        "out_channels": 24,
-        "main_src": "e_conv6",
-        "skip_src": "e_conv1",
-        "skip_count": 32,  # torch.cat([x1, x6], dim=1)
-    }),
-])
-
-
-
-
 def _resize_chw_array(arr: np.ndarray, max_side: int) -> np.ndarray:
-    """Resize (H, W) or (H, W, 3) float array keeping aspect ratio."""
     h, w = arr.shape[:2]
     longest = max(h, w)
     if longest <= max_side:
@@ -115,7 +36,6 @@ def _resize_chw_array(arr: np.ndarray, max_side: int) -> np.ndarray:
     if arr.ndim == 2:
         im = Image.fromarray(arr.astype(np.float32), mode="F").resize((nw, nh), Image.Resampling.BILINEAR)
         return np.asarray(im, dtype=np.float32)
-    # RGB uint8-like or float
     chs = [
         np.asarray(
             Image.fromarray(arr[:, :, c].astype(np.float32), mode="F").resize((nw, nh), Image.Resampling.BILINEAR),
@@ -146,11 +66,7 @@ def _feature_to_gray_url(
     vmin: Optional[float] = None,
     vmax: Optional[float] = None,
 ) -> str:
-    """Render a raw 2D feature map as authentic grayscale (no UI theme tinting).
-
-    - mode='nonneg': 0 -> 0 (black), max -> 255 (white)
-    - mode='signed': -bound -> 0 (black), 0 -> 128 (mid gray), +bound -> 255 (white)
-    """
+    """Render raw 2D feature map as authentic 1-channel grayscale (mode='L')."""
     m = _resize_chw_array(mat_hw, max_side) if max_side is not None else mat_hw
     if mode == "signed":
         bound = float(vmax) if vmax is not None else float(max(abs(m.min()), abs(m.max()), 1e-6))
@@ -165,8 +81,6 @@ def _feature_to_gray_url(
 
 
 def _alpha_rgb_to_url(alpha_chw: np.ndarray, max_side: Optional[int] = None) -> str:
-    """Visualize a 3-channel alpha map in [-1, 1] using brightness strength (darker = stronger lift)."""
-    # Zero-DCE: negative alpha lifts dark regions; map [-1, 1] -> [0, 1] RGB preview
     hwc = np.transpose(alpha_chw, (1, 2, 0))
     if max_side is not None:
         hwc = _resize_chw_array(hwc, max_side)
@@ -184,37 +98,377 @@ def _stats(arr: np.ndarray) -> Dict[str, float]:
     }
 
 
-def _describe_input_channel(layer_name: str, idx: int) -> Tuple[str, str]:
-    """Return (label, branch) for an input channel index of a conv layer."""
-    spec = LAYER_SPECS[layer_name]
-    if layer_name == "e_conv1":
-        return (["R", "G", "B"][idx], "input")
-    if spec["skip_src"] is None:
-        return (f"{spec['main_src']}[{idx}]", "main")
-    sc = spec["skip_count"]
-    if idx < sc:
-        return (f"{spec['skip_src']}[{idx}]", "skip")
-    return (f"{spec['main_src']}[{idx - sc}]", "main")
+def _apply_act_np(x: float, act: str) -> float:
+    if act == "ReLU":
+        return max(0.0, x)
+    if act == "Tanh":
+        return float(np.tanh(x))
+    if act == "Sigmoid":
+        return float(1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0))))
+    if act == "LeakyReLU":
+        return x if x >= 0.0 else 0.01 * x
+    if act == "SiLU":
+        s = 1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
+        return float(x * s)
+    return x
 
 
-class ZeroDCEExplainer:
-    """Captures and caches all Zero-DCE intermediate tensors (max 2 images in RAM)."""
+def _pair_to_tuple(val) -> Tuple[int, int]:
+    if isinstance(val, int):
+        return (val, val)
+    return (int(val[0]), int(val[1]))
+
+
+def _trace_module(model: nn.Module, x_chw: torch.Tensor, device: torch.device) -> Dict:
+    """Dynamically trace any Conv2d-based LLIE model using forward hooks and op wrappers."""
+    mod_names = {m: n for n, m in model.named_modules()}
+
+    # Collected runtime execution records
+    layer_records: List[Dict] = []
+    rec_by_name: Dict[str, Dict] = {}
+    tensor_origin: Dict[int, str] = {}            # id(tensor) -> layer_name or "input"
+    ptr_origin: Dict[int, str] = {}               # data_ptr -> latest layer_name (for inplace)
+    cat_sources: Dict[int, List[Tuple[str, int]]] = {}  # id(cat_out) -> [(origin_name, ch_count), ...]
+    split_candidates: List[Tuple[str, torch.Tensor]] = []
+    hooks = []
+
+    def get_origin(t: torch.Tensor) -> str:
+        tid = id(t)
+        if tid in tensor_origin:
+            return tensor_origin[tid]
+        try:
+            ptr = t.data_ptr()
+            if ptr in ptr_origin:
+                return ptr_origin[ptr]
+        except Exception:
+            pass
+        return "unknown"
+
+    def mark_origin(t: torch.Tensor, name: str) -> None:
+        tensor_origin[id(t)] = name
+        try:
+            ptr_origin[t.data_ptr()] = name
+        except Exception:
+            pass
+
+    def conv_hook(mod: nn.Conv2d, args, out: torch.Tensor):
+        name = mod_names.get(mod, f"conv_{len(layer_records)}")
+        inp = args[0]
+        if isinstance(inp, (tuple, list)):
+            inp = inp[0]
+
+        # Resolve input sources from cat_sources or direct tensor origin
+        sources: List[Dict] = []
+        raw_cat = cat_sources.get(id(inp))
+        if raw_cat:
+            offset = 0
+            for src_name, ch_cnt in raw_cat:
+                sources.append({
+                    "from": src_name,
+                    "ch_start": offset,
+                    "ch_end": offset + ch_cnt,
+                    "count": ch_cnt,
+                })
+                offset += ch_cnt
+        else:
+            src_name = get_origin(inp)
+            sources.append({
+                "from": src_name,
+                "ch_start": 0,
+                "ch_end": int(inp.shape[1]),
+                "count": int(inp.shape[1]),
+            })
+
+        pre_clone = out.detach().cpu().clone().squeeze(0).numpy().astype(np.float32)
+        inp_cpu = inp.detach().cpu().squeeze(0).numpy().astype(np.float32)
+        w_cpu = mod.weight.detach().cpu().numpy().astype(np.float32)
+        b_cpu = (
+            mod.bias.detach().cpu().numpy().astype(np.float32)
+            if mod.bias is not None
+            else np.zeros(mod.out_channels, dtype=np.float32)
+        )
+
+        # Avoid duplicate name if module reused
+        unique_name = name
+        dup_i = 1
+        while unique_name in rec_by_name:
+            unique_name = f"{name}#{dup_i}"
+            dup_i += 1
+
+        rec = {
+            "name": unique_name,
+            "order": len(layer_records),
+            "in_channels": int(mod.in_channels),
+            "out_channels": int(mod.out_channels),
+            "kernel_size": _pair_to_tuple(mod.kernel_size),
+            "stride": _pair_to_tuple(mod.stride),
+            "padding": _pair_to_tuple(mod.padding),
+            "dilation": _pair_to_tuple(mod.dilation),
+            "groups": int(mod.groups),
+            "padding_mode": str(mod.padding_mode),
+            "has_bias": mod.bias is not None,
+            "inp_shape": [int(v) for v in inp.shape],
+            "out_shape": [int(v) for v in out.shape],
+            "input_arr": inp_cpu,
+            "weight": w_cpu,
+            "bias": b_cpu,
+            "pre": pre_clone,
+            "post": pre_clone,   # updated if an activation follows
+            "activation": "Linear",
+            "sources": sources,
+            "_out_id": id(out),
+            "_out_ptr": out.data_ptr(),
+        }
+        layer_records.append(rec)
+        rec_by_name[unique_name] = rec
+        mark_origin(out, unique_name)
+
+    def _record_act(act_name: str, inp_t: torch.Tensor, out_t: torch.Tensor):
+        if not isinstance(inp_t, torch.Tensor) or not isinstance(out_t, torch.Tensor):
+            return
+        # Match against the latest conv whose output matches inp_t id or data_ptr
+        target_rec = None
+        oid, optr = id(inp_t), inp_t.data_ptr()
+        for r in reversed(layer_records):
+            if r["_out_id"] == oid or r["_out_ptr"] == optr:
+                target_rec = r
+                break
+        if target_rec is not None:
+            post_np = out_t.detach().cpu().clone().squeeze(0).numpy().astype(np.float32)
+            target_rec["post"] = post_np
+            target_rec["activation"] = act_name
+            target_rec["_out_id"] = id(out_t)
+            target_rec["_out_ptr"] = out_t.data_ptr()
+            mark_origin(out_t, target_rec["name"])
+        else:
+            mark_origin(out_t, get_origin(inp_t))
+
+    def _propagate(inp_t, out_t):
+        if isinstance(inp_t, torch.Tensor) and isinstance(out_t, torch.Tensor):
+            mark_origin(out_t, get_origin(inp_t))
+
+    # Attach hooks to leaf Conv2d, activation modules, and structural ops
+    for mod in model.modules():
+        if isinstance(mod, nn.Conv2d):
+            hooks.append(mod.register_forward_hook(conv_hook))
+        elif isinstance(mod, nn.ReLU):
+            hooks.append(mod.register_forward_hook(lambda m, a, o: _record_act("ReLU", a[0], o)))
+        elif isinstance(mod, nn.LeakyReLU):
+            hooks.append(mod.register_forward_hook(lambda m, a, o: _record_act("LeakyReLU", a[0], o)))
+        elif isinstance(mod, nn.Tanh):
+            hooks.append(mod.register_forward_hook(lambda m, a, o: _record_act("Tanh", a[0], o)))
+        elif isinstance(mod, nn.Sigmoid):
+            hooks.append(mod.register_forward_hook(lambda m, a, o: _record_act("Sigmoid", a[0], o)))
+        elif isinstance(mod, nn.SiLU):
+            hooks.append(mod.register_forward_hook(lambda m, a, o: _record_act("SiLU", a[0], o)))
+        elif isinstance(mod, nn.GELU):
+            hooks.append(mod.register_forward_hook(lambda m, a, o: _record_act("GELU", a[0], o)))
+        elif isinstance(mod, (nn.MaxPool2d, nn.AvgPool2d, nn.Upsample, nn.UpsamplingBilinear2d)):
+            hooks.append(mod.register_forward_hook(lambda m, a, o: _propagate(a[0], o)))
+
+    # Save and wrap functional ops temporarily (always restored in finally)
+    orig_cat = torch.cat
+    orig_split = torch.split
+    orig_t_relu = torch.relu
+    orig_f_relu = F.relu
+    orig_t_tanh = torch.tanh
+    orig_t_sig = torch.sigmoid
+    orig_f_interp = F.interpolate
+    orig_f_pad = F.pad
+
+    def w_cat(tensors, dim=0, *args, **kwargs):
+        res = orig_cat(tensors, dim=dim, *args, **kwargs)
+        if dim == 1 and isinstance(tensors, (list, tuple)) and tensors:
+            srcs = []
+            for t in tensors:
+                if isinstance(t, torch.Tensor):
+                    srcs.append((get_origin(t), int(t.shape[1])))
+            cat_sources[id(res)] = srcs
+        return res
+
+    def w_split(tensor, split_size_or_sections, dim=0, *args, **kwargs):
+        res = orig_split(tensor, split_size_or_sections, dim=dim, *args, **kwargs)
+        if (
+            dim == 1
+            and split_size_or_sections == 3
+            and isinstance(tensor, torch.Tensor)
+            and tensor.ndim == 4
+            and tensor.shape[1] >= 3
+            and tensor.shape[1] % 3 == 0
+        ):
+            split_candidates.append((get_origin(tensor), tensor.detach().cpu().clone()))
+        return res
+
+    def w_t_relu(t, *a, **kw):
+        o = orig_t_relu(t, *a, **kw)
+        _record_act("ReLU", t, o)
+        return o
+
+    def w_f_relu(t, inplace=False):
+        o = orig_f_relu(t, inplace=inplace)
+        _record_act("ReLU", t, o)
+        return o
+
+    def w_t_tanh(t, *a, **kw):
+        o = orig_t_tanh(t, *a, **kw)
+        _record_act("Tanh", t, o)
+        return o
+
+    def w_t_sig(t, *a, **kw):
+        o = orig_t_sig(t, *a, **kw)
+        _record_act("Sigmoid", t, o)
+        return o
+
+    def w_f_interp(t, *a, **kw):
+        o = orig_f_interp(t, *a, **kw)
+        _propagate(t, o)
+        return o
+
+    def w_f_pad(t, *a, **kw):
+        o = orig_f_pad(t, *a, **kw)
+        _propagate(t, o)
+        return o
+
+    x0 = x_chw.unsqueeze(0).to(device)
+    mark_origin(x0, "input")
+
+    try:
+        torch.cat = w_cat
+        torch.split = w_split
+        torch.relu = w_t_relu
+        F.relu = w_f_relu
+        torch.tanh = w_t_tanh
+        torch.sigmoid = w_t_sig
+        F.interpolate = w_f_interp
+        F.pad = w_f_pad
+
+        with torch.no_grad():
+            final_out = model(x0)
+    finally:
+        torch.cat = orig_cat
+        torch.split = orig_split
+        torch.relu = orig_t_relu
+        F.relu = orig_f_relu
+        torch.tanh = orig_t_tanh
+        torch.sigmoid = orig_t_sig
+        F.interpolate = orig_f_interp
+        F.pad = orig_f_pad
+        for h in hooks:
+            h.remove()
+
+    output_np = final_out.squeeze(0).detach().cpu().clamp(0.0, 1.0).numpy().astype(np.float32)
+    input_np = x_chw.detach().cpu().numpy().astype(np.float32)
+
+    # Resolve main vs skip edges dynamically for every layer
+    order_map = {r["name"]: r["order"] for r in layer_records}
+    order_map["input"] = -1
+    links: List[Dict] = []
+    seen_edges = set()
+
+    for r in layer_records:
+        valid_srcs = [s for s in r["sources"] if s["from"] in order_map]
+        if not valid_srcs:
+            continue
+        # Main branch = most recently executed upstream source
+        max_ord = max(order_map[s["from"]] for s in valid_srcs)
+        for s in valid_srcs:
+            src = s["from"]
+            if order_map[src] == max_ord and src != r["name"]:
+                s["branch"] = "input" if src == "input" else "main"
+            else:
+                s["branch"] = "skip"
+            edge_key = (src, r["name"], s["branch"])
+            if edge_key not in seen_edges:
+                seen_edges.add(edge_key)
+                lbl = f"cat {src} ({s['count']}ch)" if s["branch"] == "skip" else ""
+                links.append({
+                    "from": src,
+                    "to": r["name"],
+                    "kind": s["branch"],
+                    "label": lbl,
+                    "ch_count": s["count"],
+                })
+
+    # Detect dynamic LE-curve iteration chain (works for ANY n_iters!)
+    alphas_np: List[np.ndarray] = []
+    iters_np: List[np.ndarray] = []
+    le_source_layer: Optional[str] = None
+    verify_diff = 0.0
+
+    for src_name, alpha_all in reversed(split_candidates):
+        if alpha_all.shape[-2:] != x_chw.shape[-2:]:
+            continue
+        n_iters = alpha_all.shape[1] // 3
+        a_list = [alpha_all.squeeze(0)[3 * i: 3 * (i + 1)].numpy().astype(np.float32) for i in range(n_iters)]
+        cur = input_np.copy()
+        seq = [cur]
+        for a in a_list:
+            cur = cur + a * (cur * cur - cur)
+            seq.append(np.clip(cur, 0.0, 1.0))
+        diff = float(np.abs(cur - final_out.squeeze(0).detach().cpu().numpy()).max())
+        if diff < 1e-4:
+            alphas_np = a_list
+            iters_np = seq
+            le_source_layer = src_name
+            verify_diff = diff
+            break
+
+    # Clean up internal tensor refs
+    for r in layer_records:
+        r.pop("_out_id", None)
+        r.pop("_out_ptr", None)
+
+    return {
+        "input": input_np,
+        "output": output_np,
+        "height": int(input_np.shape[1]),
+        "width": int(input_np.shape[2]),
+        "layers": layer_records,
+        "layers_by_name": rec_by_name,
+        "links": links,
+        "alphas": alphas_np,
+        "iters": iters_np,
+        "le_source_layer": le_source_layer,
+        "verify_diff": verify_diff,
+    }
+
+
+def _channel_source_info(rec: Dict, ch_idx: int) -> Tuple[str, str]:
+    """Return (label, branch) for an input channel index using traced cat sources."""
+    if rec["groups"] > 1:
+        # Depthwise / grouped conv: map output-group local index to real input channel
+        in_per_g = rec["in_channels"] // rec["groups"]
+        if len(rec["sources"]) == 1 and rec["sources"][0]["from"] == "input" and rec["in_channels"] == 3:
+            return (["R", "G", "B"][ch_idx], "input")
+        for s in rec["sources"]:
+            if s["ch_start"] <= ch_idx < s["ch_end"]:
+                local = ch_idx - s["ch_start"]
+                if s["from"] == "input" and s["count"] == 3:
+                    return (["R", "G", "B"][local], "input")
+                return (f"{s['from']}[{local}]", s.get("branch", "main"))
+        return (f"ch[{ch_idx}]", "main")
+
+    for s in rec["sources"]:
+        if s["ch_start"] <= ch_idx < s["ch_end"]:
+            local = ch_idx - s["ch_start"]
+            if s["from"] == "input" and s["count"] == 3:
+                return (["R", "G", "B"][local], "input")
+            return (f"{s['from']}[{local}]", s.get("branch", "main"))
+    if rec["in_channels"] == 3:
+        return (["R", "G", "B"][ch_idx], "input")
+    return (f"ch[{ch_idx}]", "main")
+
+
+class DynamicModelExplainer:
+    """Dynamic CNN-Explainer supporting Zero-DCE, U-Net, DirectCNN, and custom architectures."""
 
     def __init__(self, engine: LLIEEngine, cache_limit: int = 2):
         self.engine = engine
         self.cache_limit = cache_limit
         self._lock = threading.Lock()
-        # (model_id, split_id, image_id) -> dict of CPU numpy arrays + metadata
         self._cache: OrderedDict[Tuple[str, str, str], Dict] = OrderedDict()
 
-    def _require_zdce_model(self, model_id: str) -> None:
-        if model_id not in ZERO_DCE_MODELS:
-            raise ValueError(
-                f"Mô hình '{model_id}' không phải Zero-DCE. Vui lòng chọn một trong 3 mô hình Zero-DCE."
-            )
-
     def _trace(self, model_id: str, split_id: str, image_id: str) -> Dict:
-        self._require_zdce_model(model_id)
         key = (model_id, split_id, image_id)
         with self._lock:
             if key in self._cache:
@@ -223,105 +477,41 @@ class ZeroDCEExplainer:
 
         pair = self.engine._require_pair(split_id, image_id)
         low_im, orig_size = _load_pil_rgb(pair["low_path"], self.engine._resizer)
-        low = _pil_to_tensor(low_im)  # (3, H, W) float32 [0, 1]
+        normal_im, _ = _load_pil_rgb(pair["normal_path"], self.engine._resizer)
+        low = _pil_to_tensor(low_im)
+        normal = _pil_to_tensor(normal_im)
 
         with self.engine._lock:
             model = self.engine._get_model(model_id)
-            if not isinstance(model, ZeroDCE):
-                raise ValueError(f"Model {model_id} is not an instance of ZeroDCE")
-            with torch.no_grad():
-                x0 = low.unsqueeze(0).to(self.engine.device)
-                z1 = model.e_conv1(x0)
-                x1 = torch.relu(z1)
-                z2 = model.e_conv2(x1)
-                x2 = torch.relu(z2)
-                z3 = model.e_conv3(x2)
-                x3 = torch.relu(z3)
-                z4 = model.e_conv4(x3)
-                x4 = torch.relu(z4)
-                cat34 = torch.cat([x3, x4], dim=1)
-                z5 = model.e_conv5(cat34)
-                x5 = torch.relu(z5)
-                cat25 = torch.cat([x2, x5], dim=1)
-                z6 = model.e_conv6(cat25)
-                x6 = torch.relu(z6)
-                cat16 = torch.cat([x1, x6], dim=1)
-                z7 = model.e_conv7(cat16)
-                x_r = torch.tanh(z7)
+            traced = _trace_module(model, low, self.engine.device)
 
-                alphas = torch.split(x_r, 3, dim=1)
-                iters = [x0]
-                enh = x0
-                for alpha in alphas:
-                    enh = enh + alpha * (torch.pow(enh, 2) - enh)
-                    iters.append(enh)
-
-                # Sanity check against direct forward
-                ref = model(x0)
-                max_diff = float((enh - ref).abs().max().item())
-
-            weights = {}
-            biases = {}
-            for lname in LAYER_SPECS:
-                conv = getattr(model, lname)
-                weights[lname] = conv.weight.detach().cpu().numpy().astype(np.float32)
-                biases[lname] = conv.bias.detach().cpu().numpy().astype(np.float32)
-
-        def _cpu(t: torch.Tensor) -> np.ndarray:
-            return t.squeeze(0).detach().cpu().numpy().astype(np.float32)
-
-        entry = {
+        traced.update({
             "model_id": model_id,
             "model_meta": self.engine._model_meta[model_id],
             "split_id": split_id,
             "image_id": image_id,
             "low_name": pair["low_name"],
             "normal_name": pair["normal_name"],
-            "height": int(low.shape[1]),
-            "width": int(low.shape[2]),
             "orig_width": int(orig_size[0]),
             "orig_height": int(orig_size[1]),
-            "input": _cpu(x0),
-            "pre": {
-                "e_conv1": _cpu(z1),
-                "e_conv2": _cpu(z2),
-                "e_conv3": _cpu(z3),
-                "e_conv4": _cpu(z4),
-                "e_conv5": _cpu(z5),
-                "e_conv6": _cpu(z6),
-                "e_conv7": _cpu(z7),
-            },
-            "post": {
-                "e_conv1": _cpu(x1),
-                "e_conv2": _cpu(x2),
-                "e_conv3": _cpu(x3),
-                "e_conv4": _cpu(x4),
-                "e_conv5": _cpu(x5),
-                "e_conv6": _cpu(x6),
-                "e_conv7": _cpu(x_r),
-            },
-            "inputs_by_layer": {
-                "e_conv1": _cpu(x0),
-                "e_conv2": _cpu(x1),
-                "e_conv3": _cpu(x2),
-                "e_conv4": _cpu(x3),
-                "e_conv5": _cpu(cat34),
-                "e_conv6": _cpu(cat25),
-                "e_conv7": _cpu(cat16),
-            },
-            "alphas": [_cpu(a) for a in alphas],
-            "iters": [_cpu(it).clip(0.0, 1.0) for it in iters],  # I_0 .. I_8
-            "weights": weights,
-            "biases": biases,
-            "verify_diff": max_diff,
-        }
+            "normal_np": normal.numpy().astype(np.float32),
+            "low_tensor": low,
+            "normal_tensor": normal,
+        })
 
         with self._lock:
-            self._cache[key] = entry
+            self._cache[key] = traced
             self._cache.move_to_end(key)
             while len(self._cache) > self.cache_limit:
                 self._cache.popitem(last=False)
-        return entry
+        return traced
+
+    def _format_channel_label(self, tr: Dict, rec: Dict, ch: int) -> str:
+        if tr["le_source_layer"] == rec["name"] and rec["out_channels"] % 3 == 0:
+            step_idx = ch // 3 + 1
+            rgb_ch = ["R", "G", "B"][ch % 3]
+            return f"α{step_idx}·{rgb_ch}"
+        return f"ch {ch}"
 
     def get_overview(
         self,
@@ -349,55 +539,54 @@ class ZeroDCEExplainer:
         ]
 
         layers_out = []
-        for lname, spec in LAYER_SPECS.items():
-            post = tr["post"][lname]
-            is_tanh = spec["activation"] == "Tanh"
+        for rec in tr["layers"]:
+            post = rec["post"]
+            is_signed = rec["activation"] in ("Tanh", "Linear", "LeakyReLU", "GELU")
             layer_max = float(max(abs(post.min()), abs(post.max()), 1e-6))
             channels = []
-            for c in range(spec["out_channels"]):
+            for c in range(rec["out_channels"]):
                 mat = post[c]
                 st = _stats(mat)
-                if lname == "e_conv7":
-                    step_idx = c // 3 + 1
-                    rgb_ch = ["R", "G", "B"][c % 3]
-                    ch_label = f"α{step_idx}·{rgb_ch}"
-                else:
-                    ch_label = f"ch {c}"
                 channels.append({
                     "index": c,
-                    "label": ch_label,
+                    "label": self._format_channel_label(tr, rec, c),
                     "thumb": _feature_to_gray_url(
                         mat,
-                        mode="signed" if is_tanh else "nonneg",
+                        mode="signed" if is_signed else "nonneg",
                         max_side=thumb_max,
-                        vmin=None if is_tanh else 0.0,
+                        vmin=None if is_signed else 0.0,
                         vmax=layer_max,
                     ),
                     "stats": st,
                 })
 
-            # Top 8 channel indices ranked by activation energy (e_conv7 always keeps 0..23 order)
-            if lname == "e_conv7":
-                top_order = list(range(spec["out_channels"]))
+            if tr["le_source_layer"] == rec["name"] or rec["out_channels"] <= 8:
+                top_order = list(range(rec["out_channels"]))
             else:
                 ranked = sorted(channels, key=lambda item: item["stats"]["energy"], reverse=True)
                 top_order = [item["index"] for item in ranked]
 
+            skip_srcs = [s for s in rec["sources"] if s.get("branch") == "skip"]
             layers_out.append({
-                "name": lname,
-                "label": spec["label"],
-                "activation": spec["activation"],
-                "in_channels": spec["in_channels"],
-                "out_channels": spec["out_channels"],
-                "main_src": spec["main_src"],
-                "skip_src": spec["skip_src"],
-                "skip_count": spec["skip_count"],
+                "name": rec["name"],
+                "label": rec["name"],
+                "activation": rec["activation"],
+                "in_channels": rec["in_channels"],
+                "out_channels": rec["out_channels"],
+                "kernel_size": list(rec["kernel_size"]),
+                "stride": list(rec["stride"]),
+                "padding": list(rec["padding"]),
+                "dilation": list(rec["dilation"]),
+                "groups": rec["groups"],
+                "spatial_shape": rec["out_shape"][-2:],  # [H, W]
+                "has_skip": bool(skip_srcs),
+                "is_le_source": (tr["le_source_layer"] == rec["name"]),
                 "stats": _stats(post),
                 "top_order": top_order,
                 "channels": channels,
             })
 
-        # 8 alpha RGB parameter maps
+        # Optional LE-curve sequence (any n_iters!)
         alpha_maps = [
             {
                 "step": idx + 1,
@@ -407,8 +596,6 @@ class ZeroDCEExplainer:
             }
             for idx, a in enumerate(tr["alphas"])
         ]
-
-        # Progression strip I_0 .. I_8
         le_steps = [
             {
                 "step": idx,
@@ -421,18 +608,49 @@ class ZeroDCEExplainer:
             for idx, im in enumerate(tr["iters"])
         ]
 
-        # Optional final CLAHE stage
+        # Final model output (right after last layer / LE-curve) + optional CLAHE + GT ref
+        out_np = tr["output"]
+        out_tensor = torch.from_numpy(out_np)
+        m_raw = _round_metrics({
+            **calculate_metrics(out_tensor),
+            **calculate_fidelity(out_tensor, tr["normal_tensor"]),
+        })
+
         final_stage = None
+        m_clahe = None
         if clahe:
-            i8_t = torch.from_numpy(tr["iters"][8])
-            c_t = apply_clahe(i8_t, clip_limit=clip_limit, tile_grid=(tile_size, tile_size)).numpy()
+            c_t = apply_clahe(out_tensor, clip_limit=clip_limit, tile_grid=(tile_size, tile_size))
+            c_np = c_t.numpy()
             final_stage = {
                 "label": f"CLAHE ({clip_limit:.1f}, {tile_size}×{tile_size})",
-                "thumb": _rgb_to_data_url(c_t, max_side=140),
-                "mean": round(float(c_t.mean()), 4),
-                "min": round(float(c_t.min()), 4),
-                "max": round(float(c_t.max()), 4),
+                "thumb": _rgb_to_data_url(c_np, max_side=220),
+                "mean": round(float(c_np.mean()), 4),
+                "min": round(float(c_np.min()), 4),
+                "max": round(float(c_np.max()), 4),
             }
+            m_clahe = _round_metrics({
+                **calculate_metrics(c_t),
+                **calculate_fidelity(c_t, tr["normal_tensor"]),
+            })
+
+        last_layer_name = tr["layers"][-1]["name"] if tr["layers"] else "input"
+        last_act = tr["layers"][-1]["activation"] if tr["layers"] else ""
+        stage_label = (
+            f"Sau LE-curve × {len(tr['alphas'])}"
+            if tr["alphas"]
+            else f"Sau {last_layer_name} ({last_act})"
+        )
+
+        # Build links including final link from last layer -> Output
+        links = list(tr["links"])
+        if tr["layers"]:
+            links.append({
+                "from": last_layer_name,
+                "to": "output",
+                "kind": "main",
+                "label": f"LE ×{len(tr['alphas'])}" if tr["alphas"] else "",
+                "ch_count": int(out_np.shape[0]),
+            })
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
@@ -451,10 +669,24 @@ class ZeroDCEExplainer:
             "clahe": {"enabled": bool(clahe), "clip_limit": float(clip_limit), "tile_size": int(tile_size)},
             "input": {
                 "label": "Input",
-                "thumb": _rgb_to_data_url(inp, max_side=130),
+                "thumb": _rgb_to_data_url(inp, max_side=150),
                 "channels": input_channels,
             },
             "layers": layers_out,
+            "links": links,
+            "output": {
+                "label": "Output",
+                "stage_label": stage_label,
+                "shape": [1, int(out_np.shape[0]), int(out_np.shape[1]), int(out_np.shape[2])],
+                "thumb": _rgb_to_data_url(out_np, max_side=280),
+                "stats": _stats(out_np),
+                "metrics": m_raw,
+                "has_le_curve": bool(tr["alphas"]),
+                "clahe_thumb": final_stage["thumb"] if final_stage else None,
+                "clahe_label": final_stage["label"] if final_stage else None,
+                "clahe_metrics": m_clahe,
+                "gt_thumb": _rgb_to_data_url(tr["normal_np"], max_side=220),
+            },
             "alpha_maps": alpha_maps,
             "le_steps": le_steps,
             "final_clahe": final_stage,
@@ -472,19 +704,21 @@ class ZeroDCEExplainer:
         channel: int,
         top_k: int = 6,
     ) -> Dict:
+        tr = self._trace(model_id, split_id, image_id)
+
         if layer_name == "le_curve":
-            tr = self._trace(model_id, split_id, image_id)
-            step = int(channel)
-            if not (0 <= step <= 8):
-                raise ValueError("LE-curve step must be in [0, 8]")
+            n_iters = len(tr["alphas"])
+            if n_iters == 0:
+                raise ValueError("Mô hình này không có chuỗi LE-curve.")
+            step = max(0, min(n_iters, int(channel)))
             alpha_idx = max(0, step - 1)
             return {
                 "kind": "le_curve",
                 "step": step,
+                "n_iters": n_iters,
                 "width": tr["width"],
                 "height": tr["height"],
                 "i0_png": _rgb_to_data_url(tr["iters"][0], max_side=360),
-                "i_prev_png": _rgb_to_data_url(tr["iters"][max(0, step - 1)], max_side=360),
                 "i_curr_png": _rgb_to_data_url(tr["iters"][step], max_side=360),
                 "alpha_png": _alpha_rgb_to_url(tr["alphas"][alpha_idx], max_side=360),
                 "alpha_step": alpha_idx + 1,
@@ -492,63 +726,74 @@ class ZeroDCEExplainer:
                 "curr_stats": _stats(tr["iters"][step]),
             }
 
-        if layer_name not in LAYER_SPECS:
+        if layer_name not in tr["layers_by_name"]:
             raise ValueError(f"Unknown layer: {layer_name}")
-        spec = LAYER_SPECS[layer_name]
-        if not (0 <= channel < spec["out_channels"]):
+        rec = tr["layers_by_name"][layer_name]
+        if not (0 <= channel < rec["out_channels"]):
             raise ValueError(f"channel out of range for {layer_name}: {channel}")
 
-        tr = self._trace(model_id, split_id, image_id)
-        inp_all = tr["inputs_by_layer"][layer_name]
-        pre = tr["pre"][layer_name][channel]
-        post = tr["post"][layer_name][channel]
-        w_all = tr["weights"][layer_name][channel]  # (C_in, 3, 3)
-        bias = float(tr["biases"][layer_name][channel])
+        inp_all = rec["input_arr"]
+        pre = rec["pre"][channel]
+        post = rec["post"][channel]
+        w_out = rec["weight"][channel]  # (in_per_group, kh, kw)
+        bias = float(rec["bias"][channel])
 
-        c_in = spec["in_channels"]
-        is_tanh = spec["activation"] == "Tanh"
+        groups = rec["groups"]
+        in_per_g = rec["in_channels"] // groups
+        out_per_g = rec["out_channels"] // groups
+        g_idx = channel // out_per_g
+        in_start = g_idx * in_per_g
 
-        # Rank contributing input channels by kernel weight L2 norm (all 3 RGB for e_conv1)
-        if layer_name == "e_conv1":
-            selected_idx = [0, 1, 2]
+        # Rank contributing input channels inside this channel's group by kernel L2 norm
+        if in_per_g <= 3:
+            selected_local = list(range(in_per_g))
         else:
-            norms = [(c, float(np.sqrt(np.sum(w_all[c] ** 2)))) for c in range(c_in)]
+            norms = [(lc, float(np.sqrt(np.sum(w_out[lc] ** 2)))) for lc in range(in_per_g)]
             norms.sort(key=lambda pair: pair[1], reverse=True)
-            selected_idx = [c for c, _ in norms[:max(1, min(top_k, c_in))]]
+            selected_local = [lc for lc, _ in norms[:max(1, min(top_k, in_per_g))]]
 
+        is_signed = rec["activation"] in ("Tanh", "Linear", "LeakyReLU", "GELU")
         inputs_out = []
-        for idx in selected_idx:
-            lbl, branch = _describe_input_channel(layer_name, idx)
+        for lc in selected_local:
+            gc = in_start + lc
+            lbl, branch = _channel_source_info(rec, gc)
             inputs_out.append({
-                "index": idx,
+                "index": gc,
+                "local_index": lc,
                 "label": lbl,
                 "branch": branch,
-                "thumb": _feature_to_gray_url(inp_all[idx], mode="nonneg", max_side=200),
-                "kernel": [[round(float(v), 5) for v in row] for row in w_all[idx]],
-                "kernel_norm": round(float(np.sqrt(np.sum(w_all[idx] ** 2))), 5),
-                "stats": _stats(inp_all[idx]),
+                "thumb": _feature_to_gray_url(inp_all[gc], mode="nonneg", max_side=200),
+                "kernel": [[round(float(v), 5) for v in row] for row in w_out[lc]],
+                "kernel_norm": round(float(np.sqrt(np.sum(w_out[lc] ** 2))), 5),
+                "stats": _stats(inp_all[gc]),
             })
 
-        ch_label = (
-            f"α{channel // 3 + 1}·{['R', 'G', 'B'][channel % 3]}"
-            if layer_name == "e_conv7"
-            else f"ch {channel}"
-        )
+        skip_srcs = [s["from"] for s in rec["sources"] if s.get("branch") == "skip"]
+        main_srcs = [s["from"] for s in rec["sources"] if s.get("branch") != "skip"]
         return {
             "kind": "conv",
             "layer": layer_name,
             "channel": channel,
-            "channel_label": ch_label,
-            "activation": spec["activation"],
-            "in_channels": c_in,
-            "out_channels": spec["out_channels"],
-            "skip_src": spec["skip_src"],
-            "main_src": spec["main_src"],
+            "channel_label": self._format_channel_label(tr, rec, channel),
+            "activation": rec["activation"],
+            "in_channels": rec["in_channels"],
+            "in_per_group": in_per_g,
+            "out_channels": rec["out_channels"],
+            "kernel_size": list(rec["kernel_size"]),
+            "stride": list(rec["stride"]),
+            "padding": list(rec["padding"]),
+            "dilation": list(rec["dilation"]),
+            "groups": groups,
+            "skip_src": ", ".join(skip_srcs) if skip_srcs else None,
+            "main_src": ", ".join(main_srcs) if main_srcs else None,
             "bias": round(bias, 6),
-            "width": tr["width"],
-            "height": tr["height"],
+            "has_bias": rec["has_bias"],
+            "width": int(pre.shape[1]),
+            "height": int(pre.shape[0]),
+            "inp_width": int(inp_all.shape[2]),
+            "inp_height": int(inp_all.shape[1]),
             "pre_png": _feature_to_gray_url(pre, mode="signed", max_side=320),
-            "post_png": _feature_to_gray_url(post, mode="signed" if is_tanh else "nonneg", max_side=320),
+            "post_png": _feature_to_gray_url(post, mode="signed" if is_signed else "nonneg", max_side=320),
             "pre_stats": _stats(pre),
             "post_stats": _stats(post),
             "inputs": inputs_out,
@@ -566,14 +811,17 @@ class ZeroDCEExplainer:
         top_k: int = 6,
     ) -> Dict:
         tr = self._trace(model_id, split_id, image_id)
-        h, w = tr["height"], tr["width"]
-        y = max(0, min(h - 1, int(y)))
-        x = max(0, min(w - 1, int(x)))
 
         if layer_name == "le_curve":
+            n_iters = len(tr["alphas"])
+            if n_iters == 0:
+                raise ValueError("Mô hình này không có chuỗi LE-curve.")
+            h, w = tr["height"], tr["width"]
+            y = max(0, min(h - 1, int(y)))
+            x = max(0, min(w - 1, int(x)))
             rgb_names = ["R", "G", "B"]
             steps = []
-            for n in range(1, 9):
+            for n in range(1, n_iters + 1):
                 prev_rgb = tr["iters"][n - 1][:, y, x]
                 alpha_rgb = tr["alphas"][n - 1][:, y, x]
                 curr_rgb = tr["iters"][n][:, y, x]
@@ -594,60 +842,91 @@ class ZeroDCEExplainer:
                 steps.append(row)
             return {
                 "kind": "le_curve",
+                "n_iters": n_iters,
                 "y": y,
                 "x": x,
                 "width": w,
                 "height": h,
                 "input_rgb": [round(float(tr["iters"][0][c, y, x]), 5) for c in range(3)],
-                "output_rgb": [round(float(tr["iters"][8][c, y, x]), 5) for c in range(3)],
+                "output_rgb": [round(float(tr["iters"][-1][c, y, x]), 5) for c in range(3)],
                 "input_u8": [int(round(float(tr["iters"][0][c, y, x]) * 255.0)) for c in range(3)],
-                "output_u8": [int(round(float(tr["iters"][8][c, y, x]) * 255.0)) for c in range(3)],
+                "output_u8": [int(round(float(tr["iters"][-1][c, y, x]) * 255.0)) for c in range(3)],
                 "steps": steps,
             }
 
-        if layer_name not in LAYER_SPECS:
+        if layer_name not in tr["layers_by_name"]:
             raise ValueError(f"Unknown layer: {layer_name}")
-        spec = LAYER_SPECS[layer_name]
-        if not (0 <= channel < spec["out_channels"]):
+        rec = tr["layers_by_name"][layer_name]
+        if not (0 <= channel < rec["out_channels"]):
             raise ValueError(f"channel out of range: {channel}")
 
-        inp_all = tr["inputs_by_layer"][layer_name]  # (C_in, H, W)
-        w_all = tr["weights"][layer_name][channel]    # (C_in, 3, 3)
-        bias = float(tr["biases"][layer_name][channel])
-        c_in = spec["in_channels"]
+        pre_arr = rec["pre"]
+        post_arr = rec["post"]
+        oh, ow = int(pre_arr.shape[1]), int(pre_arr.shape[2])
+        y = max(0, min(oh - 1, int(y)))
+        x = max(0, min(ow - 1, int(x)))
 
-        # Exact zero-padded 3x3 slice around (y, x) matching Conv2d(..., padding=1)
-        padded = np.pad(inp_all, ((0, 0), (1, 1), (1, 1)), mode="constant", constant_values=0.0)
-        patches = padded[:, y:y + 3, x:x + 3]  # (C_in, 3, 3)
-        products = patches * w_all
-        sums = products.sum(axis=(1, 2))  # (C_in,)
+        kh, kw = rec["kernel_size"]
+        sh, sw = rec["stride"]
+        ph, pw = rec["padding"]
+        dh, dw = rec["dilation"]
+        groups = rec["groups"]
+        in_per_g = rec["in_channels"] // groups
+        out_per_g = rec["out_channels"] // groups
+        g_idx = channel // out_per_g
+        in_start = g_idx * in_per_g
+
+        # Exact padding matching PyTorch Conv2d(padding, padding_mode)
+        inp_group = torch.from_numpy(rec["input_arr"][in_start: in_start + in_per_g]).unsqueeze(0)
+        pad_mode = "constant" if rec["padding_mode"] == "zeros" else rec["padding_mode"]
+        if ph > 0 or pw > 0:
+            padded = F.pad(inp_group, (pw, pw, ph, ph), mode=pad_mode).squeeze(0).numpy()
+        else:
+            padded = inp_group.squeeze(0).numpy()
+
+        row_idx = y * sh + np.arange(kh) * dh
+        col_idx = x * sw + np.arange(kw) * dw
+        patches = padded[:, row_idx[:, None], col_idx[None, :]]  # (in_per_g, kh, kw)
+
+        w_out = rec["weight"][channel]  # (in_per_g, kh, kw)
+        bias = float(rec["bias"][channel])
+        products = patches * w_out
+        sums = products.sum(axis=(1, 2))
         total_conv_sum = float(sums.sum())
         pre_manual = total_conv_sum + bias
-        post_manual = float(np.tanh(pre_manual)) if spec["activation"] == "Tanh" else max(0.0, pre_manual)
+        post_manual = _apply_act_np(pre_manual, rec["activation"])
 
-        pre_torch = float(tr["pre"][layer_name][channel, y, x])
-        post_torch = float(tr["post"][layer_name][channel, y, x])
+        pre_torch = float(pre_arr[channel, y, x])
+        post_torch = float(post_arr[channel, y, x])
 
-        if layer_name == "e_conv1":
-            selected_idx = [0, 1, 2]
+        if in_per_g <= 3:
+            selected_local = list(range(in_per_g))
         else:
-            norms = [(c, float(np.sqrt(np.sum(w_all[c] ** 2)))) for c in range(c_in)]
+            norms = [(lc, float(np.sqrt(np.sum(w_out[lc] ** 2)))) for lc in range(in_per_g)]
             norms.sort(key=lambda pair: pair[1], reverse=True)
-            selected_idx = [c for c, _ in norms[:max(1, min(top_k, c_in))]]
+            selected_local = [lc for lc, _ in norms[:max(1, min(top_k, in_per_g))]]
 
         terms = []
         shown_sum = 0.0
-        for idx in selected_idx:
-            lbl, branch = _describe_input_channel(layer_name, idx)
-            s_val = float(sums[idx])
+        ih, iw = int(rec["input_arr"].shape[1]), int(rec["input_arr"].shape[2])
+        is_border = (
+            (y * sh - ph < 0)
+            or (x * sw - pw < 0)
+            or (y * sh - ph + (kh - 1) * dh >= ih)
+            or (x * sw - pw + (kw - 1) * dw >= iw)
+        )
+        for lc in selected_local:
+            gc = in_start + lc
+            lbl, branch = _channel_source_info(rec, gc)
+            s_val = float(sums[lc])
             shown_sum += s_val
             terms.append({
-                "index": idx,
+                "index": gc,
                 "label": lbl,
                 "branch": branch,
-                "patch": [[round(float(v), 4) for v in row] for row in patches[idx]],
-                "kernel": [[round(float(v), 5) for v in row] for row in w_all[idx]],
-                "product": [[round(float(v), 5) for v in row] for row in products[idx]],
+                "patch": [[round(float(v), 4) for v in row] for row in patches[lc]],
+                "kernel": [[round(float(v), 5) for v in row] for row in w_out[lc]],
+                "product": [[round(float(v), 5) for v in row] for row in products[lc]],
                 "partial_sum": round(s_val, 6),
             })
 
@@ -655,14 +934,17 @@ class ZeroDCEExplainer:
             "kind": "conv",
             "layer": layer_name,
             "channel": channel,
-            "activation": spec["activation"],
+            "activation": rec["activation"],
+            "kernel_size": [kh, kw],
+            "groups": groups,
             "y": y,
             "x": x,
-            "width": w,
-            "height": h,
-            "is_border": (y == 0 or x == 0 or y == h - 1 or x == w - 1),
-            "shown_channels": len(selected_idx),
-            "total_channels": c_in,
+            "width": ow,
+            "height": oh,
+            "is_border": is_border,
+            "shown_channels": len(selected_local),
+            "total_channels": in_per_g,
+            "total_layer_in_channels": rec["in_channels"],
             "terms": terms,
             "shown_sum": round(shown_sum, 6),
             "rest_sum": round(total_conv_sum - shown_sum, 6),
@@ -673,4 +955,9 @@ class ZeroDCEExplainer:
             "pre_torch": round(pre_torch, 6),
             "post_torch": round(post_torch, 6),
             "abs_error": float(abs(post_manual - post_torch)),
+            "pre_error": float(abs(pre_manual - pre_torch)),
         }
+
+
+# Backwards-compatible alias
+ZeroDCEExplainer = DynamicModelExplainer
